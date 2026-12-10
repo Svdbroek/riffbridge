@@ -25,6 +25,8 @@ Commands (all need sudo):
 Options for install, run and show:
   --tilt-gain X          multiply tilt, e.g. 1.5 if Star Power is hard to trigger
   --swap-whammy-tilt     use if pushing the whammy moves "tilt" in the live view
+  --solo-as-frets        solo frets act as the normal frets (Stage Tour has no
+                         solo frets of its own)
   --max-guitars N        how many guitars to use at most (default 4)
   --kernel-driver        read the kernel driver's guitar devices instead (for
                          when SteamOS's driver handles these guitars itself)
@@ -50,7 +52,7 @@ import sys
 import threading
 import time
 
-VERSION = "7"
+VERSION = "8"
 
 XBOX_VID, XBOX_PID = 0x0E6F, 0x0248   # Xbox Riffmaster receiver
 PS4_VID, PS4_PID = 0x0E6F, 0x024A     # PS4 Riffmaster receiver (what we pretend to be)
@@ -392,13 +394,15 @@ _HAT = {(1, 0, 0, 0): 0, (1, 0, 0, 1): 1, (0, 0, 0, 1): 2, (0, 1, 0, 1): 3,
         (0, 1, 0, 0): 4, (0, 1, 1, 0): 5, (0, 0, 1, 0): 6, (1, 0, 1, 0): 7}
 
 
-def ps4_report(st, counter, tilt_gain=1.0):
+def ps4_report(st, counter, tilt_gain=1.0, solo_as_frets=False):
     """GuitarState -> PS4 Riffmaster input report (ID 1, 64 bytes).
 
     Bytes: 1-2 joystick, 5 hat (strum) + face buttons, 6 L1 share options L3,
     7 PS + counter, 43 pickup 0-4, 44 whammy, 45 tilt, 46 upper frets,
     47 lower (solo) frets."""
     upper, lower = st.upper & 0x1F, st.lower & 0x1F
+    if solo_as_frets:          # games without solo frets: make them normal frets
+        upper, lower = upper | lower, 0
     frets = upper | lower
     r = bytearray(64)
     r[0] = 0x01
@@ -1159,7 +1163,7 @@ class OwnReceiver(threading.Thread):
         auth = GipAuth(lambda pkt, ack: session.send(GIP_AUTH, pkt, ack=ack), self.note)
         counter = 0
         attempt = 0
-        guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
+        guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
 
         def begin(how):
             nonlocal deadline
@@ -1220,7 +1224,7 @@ class OwnReceiver(threading.Thread):
                     self.state.keys.discard(BTN_MODE)
                     if self.guide:
                         self.state.keys.add(BTN_MODE)
-                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
+                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
                 elif cmd == GIP_INPUT and not opts & OPT_INTERNAL:
                     if not self.connected:
                         self.connected = True
@@ -1229,7 +1233,7 @@ class OwnReceiver(threading.Thread):
                     self.inputs += 1
                     self.state.set_gip_input(payload, self.guide)
                     counter += 1
-                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
+                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
                 elif cmd == GIP_STATUS and payload and not payload[0] & 0x80:
                     self.note("guitar reports it disconnected")
 
@@ -1409,7 +1413,7 @@ class Mirror(threading.Thread):
             guitar = self.guitar_factory(self.slot, self.log)
             self.log("%s: connected, mirrored as virtual PS4 guitar %s" % (name, guitar.node))
             counter = 0
-            guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
+            guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
             dropped = False
             while not self.stop_event.is_set():
                 ready, _, _ = select.select([fd], [], [], 0.25)
@@ -1440,7 +1444,7 @@ class Mirror(threading.Thread):
                         self.state.axis(code, value)
                 if changed:
                     counter += 1
-                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
+                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
         except OSError as e:
             if e.errno not in (errno.ENODEV, errno.ENOENT):
                 self.failed = True
@@ -1654,6 +1658,8 @@ def cmd_install(opts):
     flags = "--tilt-gain %g --max-guitars %d" % (opts.tilt_gain, opts.max_guitars)
     if opts.swap_whammy_tilt:
         flags += " --swap-whammy-tilt"
+    if opts.solo_as_frets:
+        flags += " --solo-as-frets"
     if opts.kernel_driver:
         flags += " --kernel-driver"
     with open(SERVICE_PATH, "w") as f:
@@ -1934,6 +1940,8 @@ def main(argv=None):
                         choices=["install", "uninstall", "status", "show", "test", "diag", "run"])
     parser.add_argument("--tilt-gain", type=float, default=1.0)
     parser.add_argument("--swap-whammy-tilt", action="store_true")
+    parser.add_argument("--solo-as-frets", action="store_true",
+                        help="solo frets act as the normal frets (for games without solo frets)")
     parser.add_argument("--max-guitars", type=int, default=4)
     parser.add_argument("--wait", type=int, default=30,
                         help="diag: seconds to watch while you switch the guitars on")
