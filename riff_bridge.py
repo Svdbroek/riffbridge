@@ -45,7 +45,7 @@ import sys
 import threading
 import time
 
-VERSION = "3"
+VERSION = "4"
 
 XBOX_VID, XBOX_PID = 0x0E6F, 0x0248   # Xbox Riffmaster receiver
 PS4_VID, PS4_PID = 0x0E6F, 0x024A     # PS4 Riffmaster receiver (what we pretend to be)
@@ -849,6 +849,69 @@ def cmd_status(opts):
     return 0
 
 
+def kernel_log():
+    out = subprocess.run(["dmesg"], capture_output=True, text=True, check=False).stdout
+    return out.splitlines()
+
+
+def gip_bus_devices():
+    """Devices on the xbox-gip driver's own bus, if it has one."""
+    out = []
+    for bus in glob.glob("/sys/bus/*gip*/devices/*"):
+        uevent = read_attr(bus, "uevent").replace("\n", " ")
+        out.append("%s driver %s %s" % (os.path.basename(bus), driver_of(bus), uevent[:90]))
+    return out
+
+
+def related_inputs():
+    """Every input device that could be a guitar: below a receiver, PDP
+    vendor id, or a telling name."""
+    lines = []
+    for inp in sorted(glob.glob(os.path.join(SYSFS_INPUT, "input*"))):
+        name = read_attr(inp, "name")
+        vendor, product = read_attr(inp, "id/vendor"), read_attr(inp, "id/product")
+        below = receiver_of(inp)
+        if not (below or vendor == "%04x" % XBOX_VID
+                or re.search(r"pdp|riff|xbox|gip|guitar", name, re.I)):
+            continue
+        events = [os.path.basename(e) for e in glob.glob(os.path.join(inp, "event*"))]
+        keys = parse_caps(read_attr(inp, "capabilities/key") or "0")
+        absb = parse_caps(read_attr(inp, "capabilities/abs") or "0")
+        tail = "/".join(os.path.realpath(inp).split("/")[-5:])
+        lines.append("  %s %s \"%s\" id %s:%s %s" % (
+            os.path.basename(inp), ",".join(events) or "no-event-node", name, vendor, product,
+            "below receiver " + os.path.basename(below) if below else "path .../" + tail))
+        lines.append("    %s" % describe_caps(keys, absb))
+    return lines
+
+
+def watch_guitar_connection(seconds):
+    """Let the user switch the guitars on while we record what the kernel
+    and the driver do."""
+    before = len(kernel_log())
+    inputs_before = set(glob.glob(os.path.join(SYSFS_INPUT, "input*")))
+    print(">>> Switch the guitars ON now (hold the Xbox button) and press a few frets "
+          "once they're connected. Watching for %d s..." % seconds)
+    time.sleep(seconds)
+    new_inputs = set(glob.glob(os.path.join(SYSFS_INPUT, "input*"))) - inputs_before
+    log = kernel_log()[before:]
+    pattern = re.compile(r"gip|xbox|0e6f|pdp|riff|input|hid|usb (\d+-[\d.]+)", re.I)
+    shown = [l for l in log if pattern.search(l)]
+    print("Kernel messages while watching (%d of %d):" % (min(len(shown), 25), len(log)))
+    for line in shown[-25:]:
+        print("  " + line[:150])
+    print("New input devices: %s" % (" ".join(os.path.basename(p) for p in sorted(new_inputs))
+                                     or "none"))
+    bus = gip_bus_devices()
+    print("GIP bus devices: %s" % ("" if bus else "none"))
+    for line in bus:
+        print("  " + line)
+    lines = related_inputs()
+    print("Input devices that could be a guitar: %s" % ("" if lines else "none"))
+    for line in lines:
+        print(line)
+
+
 def cmd_diag(opts):
     """Report how each receiver is set up and what its guitar sends."""
     need_root()
@@ -878,6 +941,8 @@ def cmd_diag(opts):
             print("%s  \"%s\"  serial %s  drivers: %s" % (
                 os.path.basename(dev), read_attr(dev, "product"), read_attr(dev, "serial"),
                 ", ".join(d for _, d in receiver_interfaces(dev))))
+        if opts.wait > 0:
+            watch_guitar_connection(opts.wait)
         params = sorted(glob.glob("/sys/module/xbox_gip/parameters/*"))
         if params:
             print("xbox_gip settings: " + "  ".join(
@@ -957,6 +1022,8 @@ def main(argv=None):
     parser.add_argument("--tilt-gain", type=float, default=1.0)
     parser.add_argument("--swap-whammy-tilt", action="store_true")
     parser.add_argument("--max-guitars", type=int, default=4)
+    parser.add_argument("--wait", type=int, default=20,
+                        help="diag: seconds to watch while you switch the guitars on")
     opts = parser.parse_args(argv)
     commands = {"install": cmd_install, "uninstall": cmd_uninstall,
                 "status": cmd_status, "diag": cmd_diag}
