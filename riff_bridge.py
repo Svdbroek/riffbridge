@@ -45,7 +45,7 @@ import sys
 import threading
 import time
 
-VERSION = "4"
+VERSION = "5"
 
 XBOX_VID, XBOX_PID = 0x0E6F, 0x0248   # Xbox Riffmaster receiver
 PS4_VID, PS4_PID = 0x0E6F, 0x024A     # PS4 Riffmaster receiver (what we pretend to be)
@@ -708,7 +708,8 @@ def run_bridge(opts, log, show=False, mirror_factory=Mirror,
                     lines.append("%d receiver(s) found without a guitar input yet - wait a few "
                                  "seconds after switching the guitar on" % waiting)
                 if not receivers and not mirrors:
-                    lines.append("No Xbox Riffmaster receiver or guitar found yet.")
+                    lines.append("No guitar yet. Switch your Xbox Riffmaster on (its receiver "
+                                 "only appears while the guitar is on).")
                 lines.append("")
                 lines.extend(log.lines)
                 out = "\x1b[%dA" % drawn if drawn else ""
@@ -836,7 +837,7 @@ def cmd_status(opts):
           (", installed version %s" % ver if ver else ", not installed"))
     devs = scan_receivers()
     if not devs:
-        print("Receivers: none plugged in")
+        print("Receivers: none found (they only appear while their guitar is on)")
     for dev in devs:
         print("Receiver %s: drivers %s" % (os.path.basename(dev), ", ".join(
             d for _, d in receiver_interfaces(dev))))
@@ -892,7 +893,12 @@ def watch_guitar_connection(seconds):
     inputs_before = set(glob.glob(os.path.join(SYSFS_INPUT, "input*")))
     print(">>> Switch the guitars ON now (hold the Xbox button) and press a few frets "
           "once they're connected. Watching for %d s..." % seconds)
-    time.sleep(seconds)
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        left = int(end - time.monotonic())
+        print("\r    %2d s left " % left, end="", flush=True)
+        time.sleep(0.5)
+    print()
     new_inputs = set(glob.glob(os.path.join(SYSFS_INPUT, "input*"))) - inputs_before
     log = kernel_log()[before:]
     pattern = re.compile(r"gip|xbox|0e6f|pdp|riff|input|hid|usb (\d+-[\d.]+)", re.I)
@@ -919,12 +925,21 @@ def cmd_diag(opts):
         VERSION, os.uname().release, "ok" if os.path.exists(UHID_PATH) else "MISSING",
         GIP_DRIVER, "present" if os.path.isdir(os.path.join(SYSFS_USB_DRIVERS, GIP_DRIVER))
         else "MISSING"))
-    devs = scan_receivers()
-    if not devs:
-        print("No Xbox Riffmaster receiver plugged in.")
-        return 1
     was_active = pause_service()
     try:
+        def pdp_devices(title):
+            found = scan_vendor_devices()
+            print("%s: %s" % (title, "" if found else "none"))
+            for d, p, n in found:
+                print("  %s 0e6f:%s \"%s\"" % (os.path.basename(d), p, n))
+
+        pdp_devices("PDP USB devices now")
+        if opts.wait > 0:
+            watch_guitar_connection(opts.wait)
+            pdp_devices("PDP USB devices after watching")
+        devs = scan_receivers()
+        if not devs:
+            print("No Xbox Riffmaster receiver (0e6f:0248) found.")
         repaired = False
         for dev in devs:
             if needs_repair(dev):
@@ -941,8 +956,6 @@ def cmd_diag(opts):
             print("%s  \"%s\"  serial %s  drivers: %s" % (
                 os.path.basename(dev), read_attr(dev, "product"), read_attr(dev, "serial"),
                 ", ".join(d for _, d in receiver_interfaces(dev))))
-        if opts.wait > 0:
-            watch_guitar_connection(opts.wait)
         params = sorted(glob.glob("/sys/module/xbox_gip/parameters/*"))
         if params:
             print("xbox_gip settings: " + "  ".join(
@@ -1022,7 +1035,7 @@ def main(argv=None):
     parser.add_argument("--tilt-gain", type=float, default=1.0)
     parser.add_argument("--swap-whammy-tilt", action="store_true")
     parser.add_argument("--max-guitars", type=int, default=4)
-    parser.add_argument("--wait", type=int, default=20,
+    parser.add_argument("--wait", type=int, default=30,
                         help="diag: seconds to watch while you switch the guitars on")
     opts = parser.parse_args(argv)
     commands = {"install": cmd_install, "uninstall": cmd_uninstall,
