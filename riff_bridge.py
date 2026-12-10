@@ -3,40 +3,39 @@
 Xbox PDP Riffmaster guitars.
 
 Stage Tour's Linux build does not recognise the Xbox Riffmaster, but it does
-accept the PlayStation 4 Riffmaster. This program reads each Xbox Riffmaster
-receiver (USB 0e6f:0248) directly and mirrors it as a virtual
-"PDP RiffMaster Guitar for PS4" (0e6f:024a): both fret rows, strum, whammy,
-tilt, pickup switch, joystick, Start, Select and the Xbox button.
-Every receiver that is plugged in gets its own virtual guitar, so two (or
-more) guitars work at the same time. Receivers can be plugged and unplugged
-while it runs.
+accept the PlayStation 4 Riffmaster. SteamOS's xbox-gip driver turns each
+Xbox Riffmaster into an input device; this program reads those devices and
+mirrors every guitar as a virtual "PDP RiffMaster Guitar for PS4" (0e6f:024a):
+both fret rows, strum, whammy, tilt, joystick, Start, Select and the Xbox
+button. Every guitar gets its own virtual guitar, so two (or more) guitars
+work at the same time. Guitars can be switched on and off while it runs.
 
 Commands (all need sudo):
   install     copy to /etc/riffbridge, add a udev rule and a background
               service that starts on boot, and start it
-  uninstall   stop and remove everything that install added
-  status      show whether the service runs and its recent log
+  uninstall   stop and remove everything install added
+  status      is the service running, which receivers and guitars are found
   show        live view of what each guitar sends (pauses the service)
-  diag        report how each receiver is set up and whether its guitar answers
+  diag        report how each receiver is set up and what its guitar sends
   run         run the bridge in this window (what the service runs)
 
 Options for install, run and show:
-  --tilt-gain X     multiply tilt, e.g. 1.5 if Star Power is hard to trigger
-  --max-guitars N   how many receivers to use at most (default 4)
-  --debug           also print raw USB packets (run/show)
+  --tilt-gain X          multiply tilt, e.g. 1.5 if Star Power is hard to trigger
+  --swap-whammy-tilt     use if pushing the whammy moves "tilt" in the live view
+  --max-guitars N        how many guitars to use at most (default 4)
 
-Data formats are taken from the PlasticBand documentation
-(github.com/TheNathannator/PlasticBand), the GIP handling follows the Linux
-xpad and xone drivers.
+PS4 report layout from the PlasticBand documentation
+(github.com/TheNathannator/PlasticBand); the input events follow the
+xbox-gip driver's PDP guitar support.
 """
 
 import argparse
 import collections
-import ctypes
 import errno
 import fcntl
 import glob
 import os
+import re
 import select
 import shutil
 import signal
@@ -46,12 +45,13 @@ import sys
 import threading
 import time
 
-VERSION = "2"
+VERSION = "3"
 
 XBOX_VID, XBOX_PID = 0x0E6F, 0x0248   # Xbox Riffmaster receiver
 PS4_VID, PS4_PID = 0x0E6F, 0x024A     # PS4 Riffmaster receiver (what we pretend to be)
 PS4_NAME = b"PDP RiffMaster Guitar for PS4"
 PS4_VERSION = 0x0101
+GIP_DRIVER = "xbox-gip"
 
 INSTALL_DIR = "/etc/riffbridge"
 INSTALL_PATH = os.path.join(INSTALL_DIR, "riff_bridge.py")
@@ -60,8 +60,11 @@ SERVICE_PATH = "/etc/systemd/system/riffbridge.service"
 RULE_PATH = "/etc/udev/rules.d/70-riffbridge.rules"
 PROBE_RULE_PATH = "/etc/udev/rules.d/70-riff-probe.rules"
 SYSFS_USB = "/sys/bus/usb/devices"
+SYSFS_USB_DRIVERS = "/sys/bus/usb/drivers"
+SYSFS_INPUT = "/sys/class/input"
 SYSFS_HIDRAW = "/sys/class/hidraw"
 UHID_PATH = "/dev/uhid"
+DEV_INPUT = "/dev/input"
 
 # ---------------------------------------------------------------- logging ----
 
@@ -70,10 +73,9 @@ class Log:
     """Prints to stdout (the journal for the service) or keeps the last lines
     for the live view."""
 
-    def __init__(self, debug=False):
-        self.debug_enabled = debug
+    def __init__(self):
         self.capture = False
-        self.lines = collections.deque(maxlen=5)
+        self.lines = collections.deque(maxlen=6)
         self.lock = threading.Lock()
 
     def __call__(self, msg):
@@ -83,10 +85,6 @@ class Log:
                 self.lines.append(line)
             else:
                 print(line, flush=True)
-
-    def debug(self, msg):
-        if self.debug_enabled:
-            self(msg)
 
 
 # ------------------------------------------------------------------ sysfs ----
@@ -100,6 +98,11 @@ def read_attr(path, name):
         return ""
 
 
+def write_attr(path, name, value):
+    with open(os.path.join(path, name), "w") as f:
+        f.write(value)
+
+
 def driver_of(path):
     try:
         return os.path.basename(os.readlink(os.path.join(path, "driver")))
@@ -107,20 +110,20 @@ def driver_of(path):
         return "none"
 
 
+def is_receiver(dev):
+    return (read_attr(dev, "idVendor") == "%04x" % XBOX_VID
+            and read_attr(dev, "idProduct") == "%04x" % XBOX_PID)
+
+
 def scan_receivers():
-    """Sysfs paths of all Xbox Riffmaster receivers, in USB port order."""
-    found = []
-    for dev in sorted(glob.glob(os.path.join(SYSFS_USB, "*"))):
-        if ":" in os.path.basename(dev):
-            continue
-        if (read_attr(dev, "idVendor") == "%04x" % XBOX_VID
-                and read_attr(dev, "idProduct") == "%04x" % XBOX_PID):
-            found.append(dev)
-    return found
+    """Real sysfs paths of all Xbox Riffmaster receivers, in USB port order.
+    (The entries in /sys/bus/usb/devices are links; input devices are matched
+    to receivers by real path.)"""
+    return [os.path.realpath(d) for d in sorted(glob.glob(os.path.join(SYSFS_USB, "*")))
+            if ":" not in os.path.basename(d) and is_receiver(d)]
 
 
 def scan_vendor_devices(vid=XBOX_VID):
-    """[(sysfs path, product id, product name)] of all USB devices from PDP."""
     out = []
     for dev in sorted(glob.glob(os.path.join(SYSFS_USB, "*"))):
         if ":" not in os.path.basename(dev) and read_attr(dev, "idVendor") == "%04x" % vid:
@@ -128,260 +131,212 @@ def scan_vendor_devices(vid=XBOX_VID):
     return out
 
 
-EP_TYPES = {0: "ctrl", 1: "isoc", 2: "bulk", 3: "int"}
-
-
-def parse_usb_descriptors(raw):
-    """Interfaces (every alternate setting) from a device's raw 'descriptors'
-    file: [{number, alt, cls, sub, proto, endpoints: [(addr, type, maxp)]}].
-    Unlike the ep_* folders in sysfs this also covers alternate settings that
-    are not active."""
-    intfs = []
-    i = 0
-    while i + 2 <= len(raw):
-        length, dtype = raw[i], raw[i + 1]
-        if length < 2:
-            break
-        d = raw[i:i + length]
-        if dtype == 0x04 and length >= 9:
-            intfs.append({"number": d[2], "alt": d[3], "cls": d[5], "sub": d[6],
-                          "proto": d[7], "endpoints": []})
-        elif dtype == 0x05 and length >= 7 and intfs:
-            intfs[-1]["endpoints"].append((d[2], d[3] & 0x03, d[4] | (d[5] << 8)))
-        i += length
-    return intfs
-
-
-def read_descriptors(dev):
-    try:
-        with open(os.path.join(dev, "descriptors"), "rb") as f:
-            return parse_usb_descriptors(f.read())
-    except OSError:
-        return []
-
-
-def find_gip_interface(dev):
-    """The receiver's GIP data interface: a vendor interface (in any alternate
-    setting) with an IN and an OUT endpoint, interrupt or bulk. Returns a dict
-    with path, number, alt, ep_in, ep_out, maxp and kind."""
-    config = read_attr(dev, "bConfigurationValue") or "1"
+def receiver_interfaces(dev):
+    """[(interface sysfs path, driver)] of a receiver."""
     base = os.path.basename(dev)
-    candidates = []
-    for intf in read_descriptors(dev):
-        if intf["cls"] != 0xFF:
+    return [(p, driver_of(p)) for p in sorted(glob.glob(os.path.join(dev, base + ":*")))]
+
+
+def needs_repair(dev):
+    """True when the receiver's main interface has no driver - the state the
+    first two versions of this program left it in."""
+    intfs = receiver_interfaces(dev)
+    return bool(intfs) and intfs[0][1] == "none"
+
+
+def reconnect_receiver(dev):
+    """Disconnect and reconnect the receiver in software, so the xbox-gip
+    driver picks it up again (same as unplugging it)."""
+    write_attr(dev, "authorized", "0")
+    time.sleep(0.5)
+    write_attr(dev, "authorized", "1")
+
+
+# ------------------------------------------------------------ input devices ----
+
+EV_SYN, EV_KEY, EV_ABS = 0x00, 0x01, 0x03
+SYN_REPORT, SYN_DROPPED = 0, 3
+
+BTN_SOUTH, BTN_EAST, BTN_NORTH, BTN_WEST = 0x130, 0x131, 0x133, 0x134
+BTN_TL, BTN_SELECT, BTN_START, BTN_MODE = 0x136, 0x13A, 0x13B, 0x13C
+BTN_THUMBL, BTN_THUMBR = 0x13D, 0x13E
+BTN_DPAD_UP, BTN_DPAD_DOWN, BTN_DPAD_LEFT, BTN_DPAD_RIGHT = 0x220, 0x221, 0x222, 0x223
+BTN_TRIGGER_HAPPY1 = 0x2C0
+
+ABS_X, ABS_Y, ABS_Z, ABS_RX, ABS_RY = 0x00, 0x01, 0x02, 0x03, 0x04
+ABS_HAT0X, ABS_HAT0Y = 0x10, 0x11
+
+EVIOCGRAB = 0x40044590                 # _IOW('E', 0x90, int)
+EVIOCGKEY_96 = 0x80604518              # _IOC(READ, 'E', 0x18, 96)
+
+
+def EVIOCGABS(code):                   # _IOR('E', 0x40 + code, struct input_absinfo)
+    return 0x80184540 + code
+
+
+EVENT = struct.Struct("llHHi")         # struct input_event on 64-bit Linux
+
+KEY_NAMES = {BTN_SOUTH: "A", BTN_EAST: "B", BTN_NORTH: "Y", BTN_WEST: "X", BTN_TL: "LB",
+             BTN_SELECT: "SELECT", BTN_START: "START", BTN_MODE: "GUIDE",
+             BTN_THUMBL: "LS", BTN_THUMBR: "STICK", BTN_DPAD_UP: "UP", BTN_DPAD_DOWN: "DOWN",
+             BTN_DPAD_LEFT: "LEFT", BTN_DPAD_RIGHT: "RIGHT"}
+KEY_NAMES.update({BTN_TRIGGER_HAPPY1 + i: "F%d" % (i + 1) for i in range(10)})
+ABS_NAMES = {ABS_X: "X", ABS_Y: "Y", ABS_Z: "Z", ABS_RX: "RX", ABS_RY: "RY",
+             ABS_HAT0X: "HAT0X", ABS_HAT0Y: "HAT0Y"}
+
+
+def parse_caps(text):
+    """Bit numbers set in a sysfs capability bitmap (64-bit words, high first)."""
+    bits = set()
+    for i, word in enumerate(reversed(text.split())):
+        value = int(word, 16)
+        b = 0
+        while value:
+            if value & 1:
+                bits.add(i * 64 + b)
+            value >>= 1
+            b += 1
+    return bits
+
+
+def receiver_of(path):
+    """Sysfs path of the Xbox Riffmaster receiver an input device belongs to."""
+    p = os.path.realpath(path)
+    while p not in ("/", ""):
+        if os.path.exists(os.path.join(p, "idProduct")) and is_receiver(p):
+            return p
+        p = os.path.dirname(p)
+    return None
+
+
+InputDev = collections.namedtuple("InputDev", "sysfs node name keys abs receiver mode")
+
+
+def scan_guitar_inputs():
+    """Input devices the driver created below Xbox Riffmaster receivers."""
+    found = []
+    for inp in sorted(glob.glob(os.path.join(SYSFS_INPUT, "input*"))):
+        receiver = receiver_of(inp)
+        if receiver is None:
             continue
-        ins = [e for e in intf["endpoints"] if e[0] & 0x80 and e[1] in (2, 3)]
-        outs = [e for e in intf["endpoints"] if not e[0] & 0x80 and e[1] in (2, 3)]
-        if not ins or not outs:
+        events = glob.glob(os.path.join(inp, "event*"))
+        if not events:
             continue
-        preferred = intf["sub"] == 0x47 and intf["proto"] == 0xD0
-        candidates.append(((not preferred, intf["number"], intf["alt"]), {
-            "path": os.path.join(dev, "%s:%s.%d" % (base, config, intf["number"])),
-            "number": intf["number"], "alt": intf["alt"],
-            "ep_in": ins[0][0], "ep_out": outs[0][0], "maxp": ins[0][2] or 64,
-            "kind": "interrupt" if ins[0][1] == 3 else "bulk"}))
-    if not candidates:
-        raise RuntimeError("receiver has no usable USB interface (see: diag)")
-    candidates.sort(key=lambda c: c[0])
-    return candidates[0][1]
-
-
-def usb_node(dev):
-    return "/dev/bus/usb/%03d/%03d" % (int(read_attr(dev, "busnum") or 0),
-                                       int(read_attr(dev, "devnum") or 0))
-
-
-def usb_node_users(node):
-    """Names of the programs that have a USB device node open."""
-    users = set()
-    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
-        try:
-            for fd in os.listdir(fd_dir):
-                if os.readlink(os.path.join(fd_dir, fd)) == node:
-                    users.add(read_attr(os.path.dirname(fd_dir), "comm"))
-        except OSError:
+        keys = parse_caps(read_attr(inp, "capabilities/key") or "0")
+        absb = parse_caps(read_attr(inp, "capabilities/abs") or "0")
+        if BTN_TRIGGER_HAPPY1 in keys:
+            mode = "guitar"
+        elif BTN_SOUTH in keys:
+            mode = "gamepad"
+        else:
             continue
-    return users
+        found.append(InputDev(inp, os.path.join(DEV_INPUT, os.path.basename(events[0])),
+                              read_attr(inp, "name"), keys, absb, receiver, mode))
+    return found
 
 
-# -------------------------------------------------------------------- USB ----
-
-USBDEVFS_BULK = 0xC0185502             # _IOWR('U', 2, struct usbdevfs_bulktransfer)
-USBDEVFS_SETINTERFACE = 0x80085504     # _IOR('U', 4, struct usbdevfs_setinterface)
-USBDEVFS_CLAIMINTERFACE = 0x8004550F   # _IOR('U', 15, unsigned int)
-USBDEVFS_RELEASEINTERFACE = 0x80045510 # _IOR('U', 16, unsigned int)
-USBDEVFS_CLEAR_HALT = 0x80045515       # _IOR('U', 21, unsigned int)
-USBDEVFS_IOCTL = 0xC0105512            # _IOWR('U', 18, struct usbdevfs_ioctl)
-USBDEVFS_DISCONNECT = 0x5516           # _IO('U', 22)
-
-GONE_ERRORS = {errno.ENODEV, errno.ESHUTDOWN, errno.ENOENT, errno.EPROTO, errno.EIO}
+def describe_caps(keys, absb):
+    k = [KEY_NAMES.get(c, "%x" % c) for c in sorted(keys) if c >= 0x100]
+    a = [ABS_NAMES.get(c, "%x" % c) for c in sorted(absb)]
+    return "keys %s | axes %s" % (" ".join(k) or "-", " ".join(a) or "-")
 
 
-class UsbLink:
-    """Interrupt transfers on the receiver's GIP interface, through usbfs
-    (no libraries needed)."""
-
-    def __init__(self, dev, log):
-        self.dev = dev
-        self.log = log
-        self.node = usb_node(dev)
-        info = find_gip_interface(dev)
-        self.intf, self.ifnum, self.alt = info["path"], info["number"], info["alt"]
-        self.ep_in, self.ep_out, self.kind = info["ep_in"], info["ep_out"], info["kind"]
-        self.fd = os.open(self.node, os.O_RDWR | os.O_CLOEXEC)
-        try:
-            self._claim()
-            if self.alt:
-                fcntl.ioctl(self.fd, USBDEVFS_SETINTERFACE, struct.pack("II", self.ifnum, self.alt))
-        except BaseException:
-            os.close(self.fd)
-            raise
-        self.rbuf = ctypes.create_string_buffer(max(64, info["maxp"]))
-        self.wbuf = ctypes.create_string_buffer(64)
-
-    def _detach(self):
-        arg = struct.pack("iiQ", self.ifnum, USBDEVFS_DISCONNECT, 0)
-        try:
-            fcntl.ioctl(self.fd, USBDEVFS_IOCTL, arg)
-        except OSError:
-            pass
-
-    def _claim(self):
-        """Claim the GIP interface, taking it from a kernel driver if needed."""
-        drv = driver_of(self.intf)
-        if drv not in ("none", "usbfs"):
-            self.log("receiver %s: detaching kernel driver %s" % (os.path.basename(self.dev), drv))
-            self._detach()
-        for attempt in range(3):
-            try:
-                fcntl.ioctl(self.fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", self.ifnum))
-                return
-            except OSError as e:
-                if e.errno != errno.EBUSY or attempt == 2:
-                    if e.errno == errno.EBUSY:
-                        users = usb_node_users(self.node) - {"python3", "python"}
-                        raise RuntimeError("receiver is in use by %s" % (
-                            ", ".join(sorted(users)) or "a kernel driver")) from e
-                    raise
-                self._detach()          # someone took it back: take it over again
-                time.sleep(0.2)
-
-    def _xfer(self, ep, buf, length, timeout_ms):
-        arg = bytearray(struct.pack("<IIIxxxxQ", ep, length, timeout_ms, ctypes.addressof(buf)))
-        return fcntl.ioctl(self.fd, USBDEVFS_BULK, arg, True)
-
-    def read(self, timeout_ms):
-        """One packet, or None on timeout."""
-        try:
-            n = self._xfer(self.ep_in, self.rbuf, len(self.rbuf), timeout_ms)
-        except OSError as e:
-            if e.errno == errno.ETIMEDOUT:
-                return None
-            if e.errno == errno.EPIPE:
-                fcntl.ioctl(self.fd, USBDEVFS_CLEAR_HALT, struct.pack("I", self.ep_in))
-                return None
-            raise
-        return self.rbuf.raw[:n]
-
-    def write(self, data):
-        ctypes.memmove(self.wbuf, bytes(data), len(data))
-        self._xfer(self.ep_out, self.wbuf, len(data), 1000)
-
-    def close(self):
-        try:
-            fcntl.ioctl(self.fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", self.ifnum))
-        except OSError:
-            pass
-        os.close(self.fd)
+# ------------------------------------------------------------ guitar state ----
 
 
-# -------------------------------------------------------------------- GIP ----
+class GuitarState:
+    """What the guitar is doing, collected from input events."""
 
-GIP_ACK = 0x01
-GIP_ANNOUNCE = 0x02
-GIP_STATUS = 0x03
-GIP_IDENTIFY = 0x04
-GIP_POWER = 0x05
-GIP_VIRTUAL_KEY = 0x07
-GIP_LED = 0x0A
-GIP_INPUT = 0x20
+    def __init__(self, mode="guitar", swap=False):
+        self.mode = mode
+        self.swap = swap
+        self.ranges = {}
+        self.keys = set()
+        self.upper = self.lower = 0
+        self.hat_x = self.hat_y = 0
+        self.whammy = self.tilt = 0
+        self.jx = self.jy = 128
 
-OPT_ACK = 0x10
-OPT_INTERNAL = 0x20
-OPT_CHUNK_START = 0x40
-OPT_CHUNK = 0x80
+    def set_range(self, code, lo, hi):
+        if hi > lo:
+            self.ranges[code] = (lo, hi)
 
+    def _scale(self, code, value, default):
+        lo, hi = self.ranges.get(code, default)
+        return max(0, min(255, (value - lo) * 255 // (hi - lo)))
 
-def _varint(buf, i):
-    value, shift = 0, 0
-    while i < len(buf):
-        b = buf[i]
-        i += 1
-        value |= (b & 0x7F) << shift
-        if not b & 0x80:
-            return value, i
-        shift += 7
-    return value, i
+    def key(self, code, down):
+        if down:
+            self.keys.add(code)
+        else:
+            self.keys.discard(code)
+        if self.mode == "guitar" and BTN_TRIGGER_HAPPY1 <= code < BTN_TRIGGER_HAPPY1 + 10:
+            i = code - BTN_TRIGGER_HAPPY1
+            row, bit = ("upper", i) if i < 5 else ("lower", i - 5)
+            value = getattr(self, row)
+            setattr(self, row, value | (1 << bit) if down else value & ~(1 << bit))
+        elif self.mode == "gamepad":
+            bit = {BTN_SOUTH: 0, BTN_EAST: 1, BTN_NORTH: 2, BTN_WEST: 3, BTN_TL: 4}.get(code)
+            if bit is not None:
+                self.upper = self.upper | (1 << bit) if down else self.upper & ~(1 << bit)
 
+    def axis(self, code, value):
+        if code == ABS_HAT0X:
+            self.hat_x = (value > 0) - (value < 0)
+        elif code == ABS_HAT0Y:
+            self.hat_y = (value > 0) - (value < 0)
+        elif self.mode != "guitar":
+            return
+        elif code in (ABS_Y, ABS_Z):
+            whammy_code = ABS_Z if self.swap else ABS_Y
+            scaled = self._scale(code, value, (0, 255))
+            if code == whammy_code:
+                self.whammy = scaled
+            else:
+                self.tilt = scaled
+        elif code == ABS_RX:
+            self.jx = self._scale(code, value, (-32768, 32767))
+        elif code == ABS_RY:
+            self.jy = self._scale(code, value, (-32768, 32767))
 
-GipMessage = collections.namedtuple("GipMessage", "cmd opts seq length chunk_offset payload")
+    @property
+    def up(self):
+        return self.hat_y < 0 or BTN_DPAD_UP in self.keys
 
+    @property
+    def down(self):
+        return self.hat_y > 0 or BTN_DPAD_DOWN in self.keys
 
-def parse_gip(buf):
-    """Split one USB transfer into GIP messages."""
-    msgs = []
-    i = 0
-    while i + 4 <= len(buf):
-        cmd, opts, seq = buf[i], buf[i + 1], buf[i + 2]
-        length, j = _varint(buf, i + 3)
-        chunk_offset = 0
-        if opts & OPT_CHUNK:
-            chunk_offset, j = _varint(buf, j)
-        if cmd == 0 and length == 0:
-            break
-        msgs.append(GipMessage(cmd, opts, seq, length, chunk_offset, bytes(buf[j:j + length])))
-        i = j + length
-    return msgs
+    @property
+    def left(self):
+        return self.hat_x < 0 or BTN_DPAD_LEFT in self.keys
 
+    @property
+    def right(self):
+        return self.hat_x > 0 or BTN_DPAD_RIGHT in self.keys
 
-def gip_ack(cmd, seq, received, remaining=0):
-    """Acknowledgement, same layout as xpad/xone send."""
-    return bytes([GIP_ACK, OPT_INTERNAL, seq, 0x09, 0x00, cmd, OPT_INTERNAL]) + \
-        struct.pack("<HHH", received, 0, remaining)
+    @property
+    def click(self):
+        return (BTN_THUMBR in self.keys or BTN_THUMBL in self.keys) and not self.lower
 
-
-# ------------------------------------------------------- report translation ----
 
 _HAT = {(1, 0, 0, 0): 0, (1, 0, 0, 1): 1, (0, 0, 0, 1): 2, (0, 1, 0, 1): 3,
         (0, 1, 0, 0): 4, (0, 1, 1, 0): 5, (0, 0, 1, 0): 6, (1, 0, 1, 0): 7}
 
 
-def _clamp(v):
-    return 0 if v < 0 else 255 if v > 255 else v
+def ps4_report(st, counter, tilt_gain=1.0):
+    """GuitarState -> PS4 Riffmaster input report (ID 1, 64 bytes).
 
-
-def xbox_to_ps4(payload, guide, counter, tilt_gain=1.0):
-    """Xbox Riffmaster input payload (GIP 0x20) -> PS4 Riffmaster report (ID 1).
-
-    Xbox payload: 0 buttons (bit2 menu, bit3 view), 1 buttons (bit0-3 d-pad /
-    strum, bit6 solo flag or stick click), 2 tilt, 3 whammy, 4 pickup (0x00-0x40),
-    5 upper frets, 6 lower frets, 10-11 stick X, 12-13 stick Y (int16, +up).
-    PS4 report: 1-2 stick, 5 hat + face buttons, 6 L1/share/options/L3,
-    7 PS + counter, 43 pickup 0-4, 44 whammy, 45 tilt, 46 upper, 47 lower frets.
-    """
-    p = bytes(payload) + bytes(max(0, 14 - len(payload)))
-    b0, b1 = p[0], p[1]
-    upper, lower = p[5] & 0x1F, p[6] & 0x1F
+    Bytes: 1-2 joystick, 5 hat (strum) + face buttons, 6 L1 share options L3,
+    7 PS + counter, 44 whammy, 45 tilt, 46 upper frets, 47 lower (solo)
+    frets."""
+    upper, lower = st.upper & 0x1F, st.lower & 0x1F
     frets = upper | lower
-    jx, jy = struct.unpack_from("<hh", p, 10)
-
     r = bytearray(64)
     r[0] = 0x01
-    r[1] = _clamp((jx + 32768) >> 8)
-    r[2] = _clamp((32768 - jy) >> 8)     # PS4: 0 is up
+    r[1], r[2] = st.jx, st.jy
     r[3] = r[4] = 0x80
-
-    up, down, left, right = b1 & 1, (b1 >> 1) & 1, (b1 >> 2) & 1, (b1 >> 3) & 1
+    up, down, left, right = int(st.up), int(st.down), int(st.left), int(st.right)
     if up and down:
         up = down = 0
     if left and right:
@@ -396,31 +351,40 @@ def xbox_to_ps4(payload, guide, counter, tilt_gain=1.0):
     if frets & 0x08:
         face |= 0x10   # blue   -> square
     r[5] = _HAT.get((up, down, left, right), 8) | face
-
     b6 = 0
     if frets & 0x10:
         b6 |= 0x01     # orange -> L1
-    if b0 & 0x08:
-        b6 |= 0x10     # View   -> Share
-    if b0 & 0x04:
-        b6 |= 0x20     # Menu   -> Options
-    if lower or (b1 & 0x40):
+    if BTN_SELECT in st.keys:
+        b6 |= 0x10     # Select -> Share
+    if BTN_START in st.keys:
+        b6 |= 0x20     # Start  -> Options
+    if lower or st.click:
         b6 |= 0x40     # solo frets / stick click -> L3
     r[6] = b6
-    r[7] = (0x01 if guide else 0x00) | ((counter & 0x3F) << 2)
+    r[7] = (0x01 if BTN_MODE in st.keys else 0x00) | ((counter & 0x3F) << 2)
     r[35] = r[39] = 0x80                   # touchpad: no finger on it
-    r[43] = min(p[4] >> 4, 4)
-    r[44] = p[3]
-    r[45] = _clamp(int(p[2] * tilt_gain))
+    r[44] = st.whammy
+    r[45] = max(0, min(255, int(st.tilt * tilt_gain)))
     r[46] = upper
     r[47] = lower
     return bytes(r)
 
 
+def describe(st):
+    """One line describing a guitar's state, for the live view."""
+    def row(bits):
+        return "".join("GRYBO"[i] if bits & (1 << i) else "-" for i in range(5))
+    strum = "UP" if st.up else "DN" if st.down else "--"
+    buttons = [n for n, on in (("START", BTN_START in st.keys), ("SELECT", BTN_SELECT in st.keys),
+                               ("GUIDE", BTN_MODE in st.keys), ("CLICK", st.click)) if on]
+    return "frets %s  solo %s  strum %s  whammy %3d  tilt %3d  stick %+4d %+4d  %s" % (
+        row(st.upper), row(st.lower), strum, st.whammy, st.tilt, st.jx - 128, st.jy - 128,
+        " ".join(buttons))
+
+
 # ------------------------------------------------------------------- uhid ----
 
 UHID_DESTROY = 1
-UHID_OUTPUT = 6
 UHID_GET_REPORT = 9
 UHID_GET_REPORT_REPLY = 10
 UHID_CREATE2 = 11
@@ -450,8 +414,7 @@ PS4_DESCRIPTOR = bytes([
 
 def find_hidraw(phys):
     for path in sorted(glob.glob(os.path.join(SYSFS_HIDRAW, "hidraw*"))):
-        dev = os.path.join(path, "device")
-        if ("HID_PHYS=" + phys) in read_attr(dev, "uevent").split("\n"):
+        if ("HID_PHYS=" + phys) in read_attr(os.path.join(path, "device"), "uevent").split("\n"):
             return os.path.basename(path)
     return None
 
@@ -461,7 +424,6 @@ class VirtualGuitar:
 
     def __init__(self, slot, log):
         self.slot = slot
-        self.log = log
         self.phys = "riffbridge-%d" % slot
         self.lock = threading.Lock()
         self.stopping = threading.Event()
@@ -536,136 +498,120 @@ class VirtualGuitar:
             pass
 
 
-# --------------------------------------------------------------- receiver ----
+# ----------------------------------------------------------------- mirror ----
 
 
-class Receiver(threading.Thread):
-    """Reads one Xbox Riffmaster receiver and drives one virtual guitar."""
+class Mirror(threading.Thread):
+    """Reads one guitar's input device and drives one virtual guitar."""
 
-    def __init__(self, dev, slot, opts, log, link_factory=UsbLink, guitar_factory=VirtualGuitar):
+    def __init__(self, inp, slot, opts, log, guitar_factory=VirtualGuitar, grab=True):
         super().__init__(daemon=True)
-        self.dev = dev
-        self.port = os.path.basename(dev)
+        self.inp = inp
         self.slot = slot
+        self.port = os.path.basename(inp.receiver or inp.node)
         self.opts = opts
         self.log = log
-        self.link_factory = link_factory
         self.guitar_factory = guitar_factory
+        self.grab = grab
         self.stop_event = threading.Event()
+        self.state = GuitarState(inp.mode, opts.swap_whammy_tilt)
+        self.grabbed = False
         self.failed = False
         self.error = ""
-        self.payload = b""
-        self.guide = False
-        self.connected = False
-        self.out_seq = 0
 
     def stop(self):
         self.stop_event.set()
 
-    def _next_seq(self):
-        self.out_seq = self.out_seq % 255 + 1
-        return self.out_seq
-
-    def _power_on(self, link):
-        link.write(bytes([GIP_POWER, OPT_INTERNAL, self._next_seq(), 0x01, 0x00]))
-        link.write(bytes([GIP_LED, OPT_INTERNAL, self._next_seq(), 0x03, 0x00, 0x01, 0x14]))
+    def _sync(self, fd):
+        """Read the device's current state (at start and after dropped events)."""
+        st = self.state
+        try:
+            buf = bytearray(96)
+            fcntl.ioctl(fd, EVIOCGKEY_96, buf, True)
+            st.keys.clear()
+            st.upper = st.lower = 0
+            for code in self.inp.keys:
+                if code < 768 and buf[code // 8] & (1 << (code % 8)):
+                    st.key(code, True)
+            for code in self.inp.abs:
+                info = bytearray(24)
+                fcntl.ioctl(fd, EVIOCGABS(code), info, True)
+                value, lo, hi = struct.unpack_from("iii", info)
+                st.set_range(code, lo, hi)
+                st.axis(code, value)
+        except OSError:
+            pass
 
     def run(self):
-        link = guitar = None
-        name = "guitar %d (receiver %s)" % (self.slot, self.port)
+        name = "guitar %d (%s)" % (self.slot, self.port)
+        fd = None
+        guitar = None
         try:
-            link = self.link_factory(self.dev, self.log)
+            fd = os.open(self.inp.node, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+            if self.grab:
+                try:
+                    fcntl.ioctl(fd, EVIOCGRAB, 1)
+                    self.grabbed = True
+                except OSError as e:
+                    self.log("%s: could not take exclusive access (%s), continuing" % (name, e))
+            self._sync(fd)
             guitar = self.guitar_factory(self.slot, self.log)
-            self.log("%s: receiver ready, virtual PS4 guitar is %s" % (name, guitar.node))
-            self._loop(link, guitar, name)
+            self.log("%s: connected, mirrored as virtual PS4 guitar %s" % (name, guitar.node))
+            counter = 0
+            guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
+            dropped = False
+            while not self.stop_event.is_set():
+                ready, _, _ = select.select([fd], [], [], 0.25)
+                if not ready:
+                    continue
+                try:
+                    data = os.read(fd, EVENT.size * 64)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    break
+                changed = False
+                for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                    _, _, etype, code, value = EVENT.unpack_from(data, off)
+                    if etype == EV_SYN:
+                        if code == SYN_DROPPED:
+                            dropped = True
+                        elif code == SYN_REPORT:
+                            if dropped:
+                                self._sync(fd)
+                                dropped = False
+                            changed = True
+                    elif dropped:
+                        continue
+                    elif etype == EV_KEY:
+                        self.state.key(code, value != 0)
+                    elif etype == EV_ABS:
+                        self.state.axis(code, value)
+                if changed:
+                    counter += 1
+                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
         except OSError as e:
-            if e.errno in GONE_ERRORS:
-                self.log("%s: receiver unplugged" % name)
-            else:
-                self.failed, self.error = True, str(e)
+            if e.errno not in (errno.ENODEV, errno.ENOENT):
+                self.failed = True
+                self.error = str(e)
                 self.log("%s: error: %s" % (name, e))
         except Exception as e:  # keep the service alive whatever happens
-            self.failed, self.error = True, str(e)
+            self.failed = True
+            self.error = str(e)
             self.log("%s: error: %s" % (name, e))
         finally:
             if guitar:
                 guitar.close()
-            if link:
-                link.close()
-
-    def _loop(self, link, guitar, name):
-        counter = 0
-        chunks = {}
-        gain = self.opts.tilt_gain
-        guitar.send(xbox_to_ps4(b"", False, counter, gain))
-        self._power_on(link)
-        attempts = 1
-        next_retry = time.monotonic() + 3
-        while not self.stop_event.is_set():
-            data = link.read(250)
-            if data is None:
-                if not self.connected and time.monotonic() >= next_retry:
-                    attempts += 1
-                    if attempts == 3:
-                        self.log.debug("%s: asking the receiver to identify" % name)
-                        link.write(bytes([GIP_IDENTIFY, OPT_INTERNAL, self._next_seq(), 0x00]))
-                    self._power_on(link)
-                    next_retry = time.monotonic() + 3
-                continue
-            for m in parse_gip(data):
-                if m.cmd != GIP_INPUT:
-                    self.log.debug("%s: rx %02x opts %02x seq %d len %d: %s" % (
-                        name, m.cmd, m.opts, m.seq, m.length, m.payload.hex()))
-                if m.opts & OPT_ACK:
-                    if m.opts & OPT_CHUNK:
-                        if m.opts & OPT_CHUNK_START:
-                            chunks[m.cmd] = m.chunk_offset
-                            offset = 0
-                        else:
-                            offset = m.chunk_offset
-                        upto = offset + m.length
-                        link.write(gip_ack(m.cmd, m.seq, upto, max(chunks.get(m.cmd, 0) - upto, 0)))
-                    else:
-                        link.write(gip_ack(m.cmd, m.seq, m.length))
-                if m.cmd == GIP_ANNOUNCE:
-                    self.log("%s: guitar connected" % name)
-                    self._power_on(link)
-                elif m.cmd == GIP_VIRTUAL_KEY and m.payload:
-                    self.guide = bool(m.payload[0] & 0x01)
-                    counter += 1
-                    guitar.send(xbox_to_ps4(self.payload, self.guide, counter, gain))
-                elif m.cmd == GIP_INPUT and not (m.opts & OPT_CHUNK):
-                    if not self.connected:
-                        self.connected = True
-                        self.log("%s: receiving input" % name)
-                    if self.log.debug_enabled and m.payload != self.payload:
-                        self.log.debug("%s: input %s" % (name, m.payload.hex()))
-                    self.payload = m.payload
-                    counter += 1
-                    guitar.send(xbox_to_ps4(self.payload, self.guide, counter, gain))
+                self.log("%s: disconnected" % name)
+            if fd is not None:
+                os.close(fd)
 
 
 # ----------------------------------------------------------------- bridge ----
 
 
-def describe(payload, guide):
-    """One line describing a guitar's state, for the live view."""
-    p = bytes(payload) + bytes(max(0, 14 - len(payload)))
-    letters = "GRYBO"
-
-    def row(bits):
-        return "".join(letters[i] if bits & (1 << i) else "-" for i in range(5))
-
-    strum = "UP" if p[1] & 1 else "DN" if p[1] & 2 else "--"
-    jx, jy = struct.unpack_from("<hh", p, 10)
-    buttons = [n for n, on in (("START", p[0] & 4), ("SELECT", p[0] & 8),
-                               ("XBOX", guide), ("CLICK", p[1] & 0x40 and not p[6] & 0x1F)) if on]
-    return "frets %s  solo %s  strum %s  whammy %3d  tilt %3d  pickup %d  stick %+4d %+4d  %s" % (
-        row(p[5]), row(p[6]), strum, p[3], p[2], min(p[4] >> 4, 4), jx // 256, jy // 256,
-        " ".join(buttons))
-
-
-def run_bridge(opts, log, show=False, receiver_factory=Receiver, scan=scan_receivers):
+def run_bridge(opts, log, show=False, mirror_factory=Mirror,
+               scan_receivers_fn=scan_receivers, scan_inputs_fn=scan_guitar_inputs):
     stop = threading.Event()
 
     def on_signal(signum, frame):
@@ -674,13 +620,18 @@ def run_bridge(opts, log, show=False, receiver_factory=Receiver, scan=scan_recei
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         signal.signal(sig, on_signal)
 
-    log("riff_bridge %s started, kernel %s. Waiting for Xbox Riffmaster receivers." % (
+    log("riff_bridge %s started, kernel %s. Waiting for Xbox Riffmaster guitars." % (
         VERSION, os.uname().release))
-    receivers = {}
+    have_driver = os.path.isdir(os.path.join(SYSFS_USB_DRIVERS, GIP_DRIVER))
+    if not have_driver:
+        log("note: this system has no %s driver; guitars may not appear" % GIP_DRIVER)
+    known = set()              # receivers seen
+    mirrors = {}               # input sysfs path -> Mirror
     retry_after = {}
-    problems = {}              # receiver path -> (slot, error) of the last failed try
-    too_many_logged = set()
-    others = []
+    repaired = {}              # receiver path -> (attempts, last attempt time)
+    problems = {}              # input sysfs path -> (slot, error)
+    over_limit = set()
+    receivers = []
     drawn = 0
     next_scan = 0.0
     if show:
@@ -691,49 +642,77 @@ def run_bridge(opts, log, show=False, receiver_factory=Receiver, scan=scan_recei
             now = time.monotonic()
             if now >= next_scan:
                 next_scan = now + 1.0
-                for dev, r in list(receivers.items()):
-                    if not r.is_alive():
-                        del receivers[dev]
-                        if r.failed:
-                            retry_after[dev] = now + 5
-                            problems[dev] = (r.slot, r.error)
-                present = scan()
-                for dev in list(problems):
-                    if dev not in present:
-                        del problems[dev]
-                if show:
-                    others = [d for d in scan_vendor_devices() if d[1] != "%04x" % XBOX_PID]
-                for dev in present:
-                    if dev in receivers or retry_after.get(dev, 0) > now:
+                receivers = scan_receivers_fn()
+                for dev in list(known):
+                    if dev not in receivers:
+                        log("receiver %s unplugged (or its guitar switched off)" % os.path.basename(dev))
+                        known.discard(dev)
+                        repaired.pop(dev, None)
+                inputs = scan_inputs_fn()
+                for dev in receivers:
+                    if dev not in known:
+                        known.add(dev)
+                        log("receiver %s found" % os.path.basename(dev))
+                    # Repair receivers an older version took away from the driver: at
+                    # most twice per plug-in, 20 s apart, only while no guitar shows up.
+                    attempts, last = repaired.get(dev, (0, -1e9))
+                    if (have_driver and attempts < 2 and last + 20 < now and needs_repair(dev)
+                            and not any(i.receiver == dev for i in inputs)):
+                        repaired[dev] = (attempts + 1, now)
+                        log("receiver %s: reconnecting it to the %s driver" % (
+                            os.path.basename(dev), GIP_DRIVER))
+                        try:
+                            reconnect_receiver(dev)
+                        except OSError as e:
+                            log("receiver %s: reconnect failed (%s) - unplug it and plug it "
+                                "back in" % (os.path.basename(dev), e))
+                present = {i.sysfs for i in inputs}
+                for key in list(problems):
+                    if key not in present:
+                        del problems[key]
+                for key, m in list(mirrors.items()):
+                    if not m.is_alive():
+                        del mirrors[key]
+                        if m.failed:
+                            retry_after[key] = now + 5
+                            problems[key] = (m.slot, m.error)
+                for inp in inputs:
+                    if inp.sysfs in mirrors or retry_after.get(inp.sysfs, 0) > now:
                         continue
-                    used = {r.slot for r in receivers.values()}
-                    slot = next((s for s in range(1, opts.max_guitars + 1) if s not in used), None)
-                    if slot is None:
-                        if dev not in too_many_logged:
-                            log("receiver %s ignored: already using %d guitars" % (
-                                os.path.basename(dev), opts.max_guitars))
-                            too_many_logged.add(dev)
+                    used = {m.slot for m in mirrors.values()}
+                    slot = next(s for s in range(1, 100) if s not in used)
+                    if slot > opts.max_guitars:
+                        if inp.sysfs not in over_limit:
+                            over_limit.add(inp.sysfs)
+                            log("%s ignored: already using %d guitars" % (
+                                os.path.basename(inp.node), opts.max_guitars))
                         continue
-                    r = receiver_factory(dev, slot, opts, log)
-                    receivers[dev] = r
-                    r.start()
+                    m = mirror_factory(inp, slot, opts, log)
+                    mirrors[inp.sysfs] = m
+                    problems.pop(inp.sysfs, None)
+                    m.start()
             if show:
                 lines = []
-                for r in sorted(receivers.values(), key=lambda r: r.slot):
-                    lines.append("Guitar %d: %s" % (r.slot, describe(r.payload, r.guide)))
-                    lines.append("   raw %s" % r.payload[:14].hex(" "))
-                for dev, (slot, err) in sorted(problems.items()):
-                    if dev not in receivers:
+                for m in sorted(mirrors.values(), key=lambda m: m.slot):
+                    lines.append("Guitar %d: %s" % (m.slot, describe(m.state)))
+                    held = [KEY_NAMES.get(c, "%x" % c) for c in sorted(m.state.keys)]
+                    lines.append("   %s, %s, input %s%s, pressed: %s" % (
+                        "receiver " + os.path.basename(m.inp.receiver) if m.inp.receiver
+                        else "receiver ?", m.inp.mode, os.path.basename(m.inp.node),
+                        " (exclusive)" if m.grabbed else "", " ".join(held) or "-"))
+                for key, (slot, err) in sorted(problems.items()):
+                    if key not in mirrors:
                         lines.append("Guitar %d: PROBLEM: %s (retrying)" % (slot, err))
-                if not lines:
-                    lines.append("No Xbox Riffmaster receiver found yet.")
-                    for dev, pid, product in others:
-                        lines.append("(other PDP device: %s 0e6f:%s \"%s\")" % (
-                            os.path.basename(dev), pid, product))
+                waiting = len(receivers) - len(mirrors)
+                if waiting > 0:
+                    lines.append("%d receiver(s) found without a guitar input yet - wait a few "
+                                 "seconds after switching the guitar on" % waiting)
+                if not receivers and not mirrors:
+                    lines.append("No Xbox Riffmaster receiver or guitar found yet.")
                 lines.append("")
                 lines.extend(log.lines)
                 out = "\x1b[%dA" % drawn if drawn else ""
-                out += "".join("\x1b[2K%s\n" % line for line in lines)
+                out += "".join("\x1b[2K%s\n" % line for line in lines) + "\x1b[J"
                 sys.stdout.write(out)
                 sys.stdout.flush()
                 drawn = len(lines)
@@ -741,10 +720,10 @@ def run_bridge(opts, log, show=False, receiver_factory=Receiver, scan=scan_recei
             else:
                 stop.wait(max(next_scan - time.monotonic(), 0.05))
     finally:
-        for r in receivers.values():
-            r.stop()
-        for r in receivers.values():
-            r.join(timeout=3)
+        for m in mirrors.values():
+            m.stop()
+        for m in mirrors.values():
+            m.join(timeout=3)
         log.capture = False
         log("riff_bridge stopped")
 
@@ -767,11 +746,42 @@ def service_active():
     return systemctl("is-active", SERVICE).stdout.strip() == "active"
 
 
+def installed_version():
+    try:
+        with open(INSTALL_PATH) as f:
+            m = re.search(r'^VERSION = "(\d+)"', f.read(), re.M)
+        return m.group(1) if m else "1"
+    except OSError:
+        return None
+
+
+def pause_service():
+    """Stop the background service while we use the guitars here. Returns
+    whether to start it again afterwards (not for outdated versions, which
+    would take the receivers away from the driver again)."""
+    if not service_active():
+        return False
+    systemctl("stop", SERVICE)
+    if installed_version() != VERSION:
+        print("An older riff_bridge is installed; it stays stopped. Run 'install' with this "
+              "file to update it.")
+        return False
+    print("(background service paused)")
+    return True
+
+
+def resume_service(was_active):
+    if was_active:
+        systemctl("start", SERVICE)
+        print("(background service started again)")
+
+
 def cmd_install(opts):
     need_root()
     if not os.path.exists(UHID_PATH):
         print("/dev/uhid is missing, the bridge can't create virtual guitars here.")
         return 1
+    systemctl("stop", SERVICE)
     os.makedirs(INSTALL_DIR, exist_ok=True)
     src = os.path.abspath(__file__)
     if src != INSTALL_PATH:
@@ -785,22 +795,25 @@ def cmd_install(opts):
         os.remove(PROBE_RULE_PATH)
     subprocess.run(["udevadm", "control", "--reload-rules"], check=False)
 
+    flags = "--tilt-gain %g --max-guitars %d" % (opts.tilt_gain, opts.max_guitars)
+    if opts.swap_whammy_tilt:
+        flags += " --swap-whammy-tilt"
     with open(SERVICE_PATH, "w") as f:
         f.write("[Unit]\n"
                 "Description=Riffmaster bridge: Xbox Riffmaster as PS4 Riffmaster for Stage Tour\n"
                 "After=systemd-udevd.service\n\n"
                 "[Service]\n"
-                "ExecStart=/usr/bin/python3 -I %s run --tilt-gain %g --max-guitars %d\n"
+                "ExecStart=/usr/bin/python3 -I %s run %s\n"
                 "Restart=always\n"
                 "RestartSec=2\n\n"
                 "[Install]\n"
-                "WantedBy=multi-user.target\n" % (INSTALL_PATH, opts.tilt_gain, opts.max_guitars))
+                "WantedBy=multi-user.target\n" % (INSTALL_PATH, flags))
     systemctl("daemon-reload")
     systemctl("enable", SERVICE)
     systemctl("restart", SERVICE)
-    time.sleep(3)
-    print("Installed. The bridge now starts automatically, also in Game Mode.")
-    print("Settings: tilt gain %g, up to %d guitars." % (opts.tilt_gain, opts.max_guitars))
+    time.sleep(4)
+    print("Installed version %s. It now starts automatically, also in Game Mode." % VERSION)
+    print("Settings: %s" % flags)
     return cmd_status(opts)
 
 
@@ -818,19 +831,16 @@ def cmd_uninstall(opts):
 
 
 def cmd_status(opts):
-    installed = os.path.exists(SERVICE_PATH)
-    print("Service: %s" % ("running" if service_active() else
-                           "installed but NOT running" if installed else "not installed"))
+    ver = installed_version()
+    print("Service: %s" % ("running" if service_active() else "NOT running") +
+          (", installed version %s" % ver if ver else ", not installed"))
     devs = scan_receivers()
     if not devs:
         print("Receivers: none plugged in")
     for dev in devs:
-        try:
-            drv = driver_of(find_gip_interface(dev)["path"])
-        except RuntimeError:
-            drv = "no usable interface"
-        print("Receiver %s: driver %s" % (os.path.basename(dev), drv))
-    if installed:
+        print("Receiver %s: drivers %s" % (os.path.basename(dev), ", ".join(
+            d for _, d in receiver_interfaces(dev))))
+    if ver:
         print("Recent log:")
         out = subprocess.run(["journalctl", "-u", SERVICE, "-n", "8", "--no-pager", "-o", "cat"],
                              capture_output=True, text=True, check=False).stdout
@@ -840,62 +850,89 @@ def cmd_status(opts):
 
 
 def cmd_diag(opts):
-    """Show how each receiver is set up, then switch its guitar on and listen."""
+    """Report how each receiver is set up and what its guitar sends."""
     need_root()
-    print("riff_bridge %s diag   kernel %s   /dev/uhid %s" % (
-        VERSION, os.uname().release, "ok" if os.path.exists(UHID_PATH) else "MISSING"))
-    found = scan_vendor_devices()
-    print("PDP USB devices: %s" % ("" if found else "none"))
-    for dev, pid, product in found:
-        print("  %s  0e6f:%s  \"%s\"" % (os.path.basename(dev), pid, product))
-    was_active = service_active()
-    if was_active:
-        systemctl("stop", SERVICE)
+    print("riff_bridge %s diag   kernel %s   /dev/uhid %s   %s driver %s" % (
+        VERSION, os.uname().release, "ok" if os.path.exists(UHID_PATH) else "MISSING",
+        GIP_DRIVER, "present" if os.path.isdir(os.path.join(SYSFS_USB_DRIVERS, GIP_DRIVER))
+        else "MISSING"))
+    devs = scan_receivers()
+    if not devs:
+        print("No Xbox Riffmaster receiver plugged in.")
+        return 1
+    was_active = pause_service()
     try:
-        for dev in scan_receivers():
-            base = os.path.basename(dev)
-            print("%s: Xbox Riffmaster receiver, speed %s" % (base, read_attr(dev, "speed")))
-            config = read_attr(dev, "bConfigurationValue") or "1"
-            for intf in read_descriptors(dev):
-                path = os.path.join(dev, "%s:%s.%d" % (base, config, intf["number"]))
-                eps = ", ".join("0x%02x %s %s %d" % (a, "in" if a & 0x80 else "out",
-                                                     EP_TYPES[t], m)
-                                for a, t, m in intf["endpoints"]) or "no endpoints"
-                print("  if%d alt%d  %02x/%02x/%02x  driver %s  %s" % (
-                    intf["number"], intf["alt"], intf["cls"], intf["sub"], intf["proto"],
-                    driver_of(path) if intf["alt"] == 0 else "-", eps))
+        repaired = False
+        for dev in devs:
+            if needs_repair(dev):
+                print("%s: main interface has no driver, reconnecting it" % os.path.basename(dev))
+                try:
+                    reconnect_receiver(dev)
+                    repaired = True
+                except OSError as e:
+                    print("  reconnect failed: %s - unplug it and plug it back in" % e)
+        if repaired:
+            time.sleep(4)
+            devs = scan_receivers()
+        for dev in devs:
+            print("%s  \"%s\"  serial %s  drivers: %s" % (
+                os.path.basename(dev), read_attr(dev, "product"), read_attr(dev, "serial"),
+                ", ".join(d for _, d in receiver_interfaces(dev))))
+        params = sorted(glob.glob("/sys/module/xbox_gip/parameters/*"))
+        if params:
+            print("xbox_gip settings: " + "  ".join(
+                "%s=%s" % (os.path.basename(p), read_attr(p, "")) for p in params))
+        inputs = scan_guitar_inputs()
+        if not inputs:
+            print("No guitar input device found below the receivers - were the guitars on?")
+        for inp in inputs:
+            print("%s: %s \"%s\" mode %s" % (
+                os.path.basename(inp.receiver), os.path.basename(inp.node), inp.name, inp.mode))
+            print("  %s" % describe_caps(inp.keys, inp.abs))
             try:
-                info = find_gip_interface(dev)
-            except RuntimeError as e:
-                print("  %s" % e)
-                continue
-            print("  GIP interface: if%d alt%d, %s, in 0x%02x out 0x%02x" % (
-                info["number"], info["alt"], info["kind"], info["ep_in"], info["ep_out"]))
-            try:
-                link = UsbLink(dev, print)
-            except Exception as e:
-                print("  OPEN FAILED: %s" % e)
-                continue
-            try:
-                print("  sending power on, listening 5 s (press a few frets)...")
-                link.write(bytes([GIP_POWER, OPT_INTERNAL, 1, 0x01, 0x00]))
-                got = 0
-                end = time.monotonic() + 5
-                while time.monotonic() < end:
-                    data = link.read(200)
-                    if data is None:
-                        continue
-                    got += 1
-                    if got <= 15:
-                        print("  rx %s" % data[:32].hex(" "))
-                print("  %d packets received" % got if got else "  NOTHING received")
+                fd = os.open(inp.node, os.O_RDONLY | os.O_NONBLOCK)
             except OSError as e:
-                print("  USB error: %s" % e)
+                print("  open failed: %s" % e)
+                continue
+            try:
+                try:
+                    fcntl.ioctl(fd, EVIOCGRAB, 1)
+                    grab = "ok"
+                except OSError as e:
+                    grab = "FAILED (%s)" % e
+                print("  exclusive access: %s" % grab)
+                print("  >>> THIS guitar now: press frets, strum, push the whammy, tilt. "
+                      "Listening 10 s...")
+                seen = collections.OrderedDict()
+                count = 0
+                end = time.monotonic() + 10
+                while time.monotonic() < end:
+                    ready, _, _ = select.select([fd], [], [], 0.2)
+                    if not ready:
+                        continue
+                    try:
+                        data = os.read(fd, EVENT.size * 64)
+                    except BlockingIOError:
+                        continue
+                    for off in range(0, len(data) - EVENT.size + 1, EVENT.size):
+                        _, _, etype, code, value = EVENT.unpack_from(data, off)
+                        if etype == EV_KEY and value:
+                            count += 1
+                            seen[KEY_NAMES.get(code, "key%x" % code)] = 1
+                        elif etype == EV_ABS:
+                            count += 1
+                            n = ABS_NAMES.get(code, "abs%x" % code)
+                            lo, hi = seen.get(n, (value, value))
+                            seen[n] = (min(lo, value), max(hi, value))
+                if not seen:
+                    print("  NOTHING received from this guitar")
+                else:
+                    print("  %d events: " % count + "  ".join(
+                        k if v == 1 else "%s %d..%d" % (k, v[0], v[1]) for k, v in seen.items()))
             finally:
-                link.close()
+                os.close(fd)
     finally:
-        if was_active:
-            systemctl("start", SERVICE)
+        resume_service(was_active)
     return 0
 
 
@@ -904,17 +941,11 @@ def cmd_run(opts, show=False):
     if not os.path.exists(UHID_PATH):
         print("/dev/uhid is missing, the bridge can't create virtual guitars here.")
         return 1
-    log = Log(debug=opts.debug)
-    was_active = False
-    if show and service_active():
-        was_active = True
-        systemctl("stop", SERVICE)
+    was_active = pause_service() if show else False
     try:
-        run_bridge(opts, log, show=show)
+        run_bridge(opts, Log(), show=show)
     finally:
-        if was_active:
-            systemctl("start", SERVICE)
-            print("Background service started again.")
+        resume_service(was_active)
     return 0
 
 
@@ -924,17 +955,13 @@ def main(argv=None):
     parser.add_argument("command", nargs="?", default="run",
                         choices=["install", "uninstall", "status", "show", "diag", "run"])
     parser.add_argument("--tilt-gain", type=float, default=1.0)
+    parser.add_argument("--swap-whammy-tilt", action="store_true")
     parser.add_argument("--max-guitars", type=int, default=4)
-    parser.add_argument("--debug", action="store_true")
     opts = parser.parse_args(argv)
-    if opts.command == "install":
-        return cmd_install(opts)
-    if opts.command == "uninstall":
-        return cmd_uninstall(opts)
-    if opts.command == "status":
-        return cmd_status(opts)
-    if opts.command == "diag":
-        return cmd_diag(opts)
+    commands = {"install": cmd_install, "uninstall": cmd_uninstall,
+                "status": cmd_status, "diag": cmd_diag}
+    if opts.command in commands:
+        return commands[opts.command](opts)
     return cmd_run(opts, show=(opts.command == "show"))
 
 
