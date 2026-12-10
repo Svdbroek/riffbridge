@@ -45,7 +45,7 @@ import sys
 import threading
 import time
 
-VERSION = "5"
+VERSION = "6"
 
 XBOX_VID, XBOX_PID = 0x0E6F, 0x0248   # Xbox Riffmaster receiver
 PS4_VID, PS4_PID = 0x0E6F, 0x024A     # PS4 Riffmaster receiver (what we pretend to be)
@@ -212,13 +212,41 @@ def receiver_of(path):
 InputDev = collections.namedtuple("InputDev", "sysfs node name keys abs receiver mode")
 
 
-def scan_guitar_inputs():
-    """Input devices the driver created below Xbox Riffmaster receivers."""
+def _input_number(path):
+    digits = re.sub(r"\D", "", os.path.basename(path))
+    return int(digits) if digits else 0
+
+
+def match_receiver(inp, receivers):
+    """Which receiver a (virtual) input device belongs to, judging by the
+    port or serial number in its phys/uniq strings. None if unknown."""
+    phys = read_attr(inp, "phys")
+    uniq = read_attr(inp, "uniq").lower()
+    for dev in receivers:
+        base = os.path.basename(dev)
+        port = base.split("-", 1)[1] if "-" in base else base
+        serial = read_attr(dev, "serial").lower()
+        if phys and re.search(r"(^|[-/:])(%s|%s)(/|$)" % (re.escape(base), re.escape(port)), phys):
+            return dev
+        if serial and uniq and (serial in uniq or uniq in serial):
+            return dev
+    return None
+
+
+def scan_guitar_inputs(receivers=None):
+    """Input devices the driver created for Riffmaster guitars. xbox-gip
+    registers them as virtual devices (not below the USB receiver), so they
+    are recognised by their 0e6f:0248 id as well."""
+    if receivers is None:
+        receivers = scan_receivers()
     found = []
-    for inp in sorted(glob.glob(os.path.join(SYSFS_INPUT, "input*"))):
+    for inp in sorted(glob.glob(os.path.join(SYSFS_INPUT, "input*")), key=_input_number):
         receiver = receiver_of(inp)
         if receiver is None:
-            continue
+            if (read_attr(inp, "id/vendor"), read_attr(inp, "id/product")) != (
+                    "%04x" % XBOX_VID, "%04x" % XBOX_PID):
+                continue
+            receiver = match_receiver(inp, receivers)
         events = glob.glob(os.path.join(inp, "event*"))
         if not events:
             continue
@@ -627,6 +655,7 @@ def run_bridge(opts, log, show=False, mirror_factory=Mirror,
         log("note: this system has no %s driver; guitars may not appear" % GIP_DRIVER)
     known = set()              # receivers seen
     mirrors = {}               # input sysfs path -> Mirror
+    last_slot = {}             # receiver (or input) -> slot it had, to keep numbers stable
     retry_after = {}
     repaired = {}              # receiver path -> (attempts, last attempt time)
     problems = {}              # input sysfs path -> (slot, error)
@@ -673,6 +702,7 @@ def run_bridge(opts, log, show=False, mirror_factory=Mirror,
                 for key, m in list(mirrors.items()):
                     if not m.is_alive():
                         del mirrors[key]
+                        last_slot[m.inp.receiver or key] = m.slot
                         if m.failed:
                             retry_after[key] = now + 5
                             problems[key] = (m.slot, m.error)
@@ -680,7 +710,9 @@ def run_bridge(opts, log, show=False, mirror_factory=Mirror,
                     if inp.sysfs in mirrors or retry_after.get(inp.sysfs, 0) > now:
                         continue
                     used = {m.slot for m in mirrors.values()}
-                    slot = next(s for s in range(1, 100) if s not in used)
+                    slot = last_slot.get(inp.receiver or inp.sysfs)
+                    if slot is None or slot in used:
+                        slot = next(s for s in range(1, 100) if s not in used)
                     if slot > opts.max_guitars:
                         if inp.sysfs not in over_limit:
                             over_limit.add(inp.sysfs)
@@ -836,11 +868,16 @@ def cmd_status(opts):
     print("Service: %s" % ("running" if service_active() else "NOT running") +
           (", installed version %s" % ver if ver else ", not installed"))
     devs = scan_receivers()
+    inputs = scan_guitar_inputs(devs)
     if not devs:
         print("Receivers: none found (they only appear while their guitar is on)")
     for dev in devs:
         print("Receiver %s: drivers %s" % (os.path.basename(dev), ", ".join(
             d for _, d in receiver_interfaces(dev))))
+    for i in inputs:
+        print("Guitar input %s (%s), receiver %s" % (
+            os.path.basename(i.node), i.mode,
+            os.path.basename(i.receiver) if i.receiver else "?"))
     if ver:
         print("Recent log:")
         out = subprocess.run(["journalctl", "-u", SERVICE, "-n", "8", "--no-pager", "-o", "cat"],
@@ -960,12 +997,14 @@ def cmd_diag(opts):
         if params:
             print("xbox_gip settings: " + "  ".join(
                 "%s=%s" % (os.path.basename(p), read_attr(p, "")) for p in params))
-        inputs = scan_guitar_inputs()
+        inputs = scan_guitar_inputs(devs)
         if not inputs:
-            print("No guitar input device found below the receivers - were the guitars on?")
+            print("No guitar input device found - were the guitars on?")
         for inp in inputs:
-            print("%s: %s \"%s\" mode %s" % (
-                os.path.basename(inp.receiver), os.path.basename(inp.node), inp.name, inp.mode))
+            print("%s \"%s\" mode %s, receiver %s, phys \"%s\" uniq \"%s\"" % (
+                os.path.basename(inp.node), inp.name, inp.mode,
+                os.path.basename(inp.receiver) if inp.receiver else "?",
+                read_attr(inp.sysfs, "phys"), read_attr(inp.sysfs, "uniq")))
             print("  %s" % describe_caps(inp.keys, inp.abs))
             try:
                 fd = os.open(inp.node, os.O_RDONLY | os.O_NONBLOCK)
