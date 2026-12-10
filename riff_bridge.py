@@ -3,12 +3,14 @@
 Xbox PDP Riffmaster guitars.
 
 Stage Tour's Linux build does not recognise the Xbox Riffmaster, but it does
-accept the PlayStation 4 Riffmaster. SteamOS's xbox-gip driver turns each
-Xbox Riffmaster into an input device; this program reads those devices and
-mirrors every guitar as a virtual "PDP RiffMaster Guitar for PS4" (0e6f:024a):
-both fret rows, strum, whammy, tilt, joystick, Start, Select and the Xbox
-button. Every guitar gets its own virtual guitar, so two (or more) guitars
-work at the same time. Guitars can be switched on and off while it runs.
+accept the PlayStation 4 Riffmaster. This program takes each Xbox Riffmaster
+receiver (USB 0e6f:0248) from SteamOS's xbox-gip driver (whose security
+handshake fails with these guitars), talks to the guitar itself - including
+the GIP security handshake, ported from the xone driver - and mirrors it as a
+virtual "PDP RiffMaster Guitar for PS4" (0e6f:024a): both fret rows, strum,
+whammy, tilt, pickup switch, joystick, Start, Select and the Xbox button.
+Every guitar gets its own virtual guitar, so two (or more) guitars work at
+the same time. Guitars can be switched on and off while it runs.
 
 Commands (all need sudo):
   install     copy to /etc/riffbridge, add a udev rule and a background
@@ -16,6 +18,7 @@ Commands (all need sudo):
   uninstall   stop and remove everything install added
   status      is the service running, which receivers and guitars are found
   show        live view of what each guitar sends (pauses the service)
+  test        run for a minute with step-by-step messages and a USB trace file
   diag        report how each receiver is set up and what its guitar sends
   run         run the bridge in this window (what the service runs)
 
@@ -23,6 +26,8 @@ Options for install, run and show:
   --tilt-gain X          multiply tilt, e.g. 1.5 if Star Power is hard to trigger
   --swap-whammy-tilt     use if pushing the whammy moves "tilt" in the live view
   --max-guitars N        how many guitars to use at most (default 4)
+  --kernel-driver        read the kernel driver's guitar devices instead (for
+                         when SteamOS's driver handles these guitars itself)
 
 PS4 report layout from the PlasticBand documentation
 (github.com/TheNathannator/PlasticBand); the input events follow the
@@ -45,7 +50,7 @@ import sys
 import threading
 import time
 
-VERSION = "6"
+VERSION = "7"
 
 XBOX_VID, XBOX_PID = 0x0E6F, 0x0248   # Xbox Riffmaster receiver
 PS4_VID, PS4_PID = 0x0E6F, 0x024A     # PS4 Riffmaster receiver (what we pretend to be)
@@ -283,6 +288,7 @@ class GuitarState:
         self.upper = self.lower = 0
         self.hat_x = self.hat_y = 0
         self.whammy = self.tilt = 0
+        self.pickup = 0
         self.jx = self.jy = 128
 
     def set_range(self, code, lo, hi):
@@ -327,6 +333,40 @@ class GuitarState:
         elif code == ABS_RY:
             self.jy = self._scale(code, value, (-32768, 32767))
 
+    def set_gip_input(self, payload, guide=False):
+        """Take the guitar state from an Xbox Riffmaster input report (GIP
+        command 0x20). Payload bytes (PlasticBand docs): 0 buttons (bit2 Menu,
+        bit3 View, bits4-7 fret flags G R B Y), 1 buttons (bits0-3 d-pad/strum,
+        bit4 orange flag, bit6 solo flag or stick click), 2 tilt, 3 whammy,
+        4 pickup (0x00-0x40), 5 upper frets, 6 lower frets, 10-13 stick X/Y."""
+        p = bytes(payload) + bytes(max(0, 14 - len(payload)))
+        b0, b1 = p[0], p[1]
+        if p[5] or p[6]:
+            upper, lower = p[5] & 0x1F, p[6] & 0x1F
+            click = bool(b1 & 0x40) and not lower
+        else:                  # older report format: fret flags + solo flag
+            flags = ((b0 >> 4) & 1) | ((b0 >> 4) & 2) | ((b0 >> 5) & 4) | \
+                ((b0 >> 3) & 8) | ((b1 >> 0) & 0x10)
+            solo = bool(b1 & 0x40)
+            upper, lower = (0, flags) if solo else (flags, 0)
+            click = False
+        self.upper, self.lower = upper, lower
+        self.keys = set()
+        for code, on in ((BTN_START, b0 & 0x04), (BTN_SELECT, b0 & 0x08),
+                         (BTN_MODE, guide), (BTN_THUMBR, click)):
+            if on:
+                self.keys.add(code)
+        self.hat_x = ((b1 >> 3) & 1) - ((b1 >> 2) & 1)
+        self.hat_y = ((b1 >> 1) & 1) - (b1 & 1)
+        tilt, whammy = p[2], p[3]
+        if self.swap:
+            tilt, whammy = whammy, tilt
+        self.tilt, self.whammy = tilt, whammy
+        self.pickup = min(p[4] >> 4, 4)
+        jx, jy = struct.unpack_from("<hh", p, 10)
+        self.jx = max(0, min(255, (jx + 32768) >> 8))
+        self.jy = max(0, min(255, (32768 - jy) >> 8))     # PS4: 0 is up
+
     @property
     def up(self):
         return self.hat_y < 0 or BTN_DPAD_UP in self.keys
@@ -356,8 +396,8 @@ def ps4_report(st, counter, tilt_gain=1.0):
     """GuitarState -> PS4 Riffmaster input report (ID 1, 64 bytes).
 
     Bytes: 1-2 joystick, 5 hat (strum) + face buttons, 6 L1 share options L3,
-    7 PS + counter, 44 whammy, 45 tilt, 46 upper frets, 47 lower (solo)
-    frets."""
+    7 PS + counter, 43 pickup 0-4, 44 whammy, 45 tilt, 46 upper frets,
+    47 lower (solo) frets."""
     upper, lower = st.upper & 0x1F, st.lower & 0x1F
     frets = upper | lower
     r = bytearray(64)
@@ -391,6 +431,7 @@ def ps4_report(st, counter, tilt_gain=1.0):
     r[6] = b6
     r[7] = (0x01 if BTN_MODE in st.keys else 0x00) | ((counter & 0x3F) << 2)
     r[35] = r[39] = 0x80                   # touchpad: no finger on it
+    r[43] = st.pickup
     r[44] = st.whammy
     r[45] = max(0, min(255, int(st.tilt * tilt_gain)))
     r[46] = upper
@@ -524,6 +565,788 @@ class VirtualGuitar:
             os.close(self.fd)
         except OSError:
             pass
+
+
+# ------------------------------------------------------------------ crypto ----
+# Pure-Python versions of the few primitives the GIP security handshake needs:
+# TLS-1.2 style PRF (HMAC-SHA256), RSA PKCS#1 v1.5 encryption and ECDH on P-256.
+
+import hashlib
+import hmac as _hmac
+
+
+def gip_prf(key, label, seed, length):
+    """P_SHA256 as used by xone: A1 = HMAC(label+seed), out = HMAC(A+label+seed)."""
+    label = label.encode()
+    a = _hmac.new(key, label + seed, hashlib.sha256).digest()
+    out = b""
+    while len(out) < length:
+        out += _hmac.new(key, a + label + seed, hashlib.sha256).digest()
+        a = _hmac.new(key, a, hashlib.sha256).digest()
+    return out[:length]
+
+
+def _der(buf, i):
+    tag, length = buf[i], buf[i + 1]
+    i += 2
+    if length & 0x80:
+        n = length & 0x7F
+        length = int.from_bytes(buf[i:i + n], "big")
+        i += n
+    return tag, buf[i:i + length], i + length
+
+
+def rsa_public_key(der):
+    """(n, e) from a DER RSAPublicKey: SEQUENCE { INTEGER n, INTEGER e }."""
+    tag, body, _ = _der(der, 0)
+    if tag != 0x30:
+        raise ValueError("not an RSA public key")
+    tag_n, n, i = _der(body, 0)
+    tag_e, e, _ = _der(body, i)
+    if tag_n != 0x02 or tag_e != 0x02:
+        raise ValueError("not an RSA public key")
+    return int.from_bytes(n, "big"), int.from_bytes(e, "big")
+
+
+def rsa_encrypt_pkcs1(der, message):
+    n, e = rsa_public_key(der)
+    k = (n.bit_length() + 7) // 8
+    pad = bytearray()
+    while len(pad) < k - len(message) - 3:
+        pad += bytes(b for b in os.urandom(k) if b)
+    em = b"\x00\x02" + bytes(pad[:k - len(message) - 3]) + b"\x00" + message
+    return pow(int.from_bytes(em, "big"), e, n).to_bytes(k, "big")
+
+
+P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+P256_G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+          0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+
+
+def _p256_add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    (x1, y1), (x2, y2) = p1, p2
+    if x1 == x2 and (y1 + y2) % P256_P == 0:
+        return None
+    if p1 == p2:
+        lam = (3 * x1 * x1 - 3) * pow(2 * y1, -1, P256_P) % P256_P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, -1, P256_P) % P256_P
+    x3 = (lam * lam - x1 - x2) % P256_P
+    return x3, (lam * (x1 - x3) - y1) % P256_P
+
+
+def _p256_mul(k, point):
+    result = None
+    while k:
+        if k & 1:
+            result = _p256_add(result, point)
+        point = _p256_add(point, point)
+        k >>= 1
+    return result
+
+
+def p256_ecdh(peer_xy):
+    """Our public key (x||y, 64 bytes) and SHA-256 of the shared secret."""
+    x, y = int.from_bytes(peer_xy[:32], "big"), int.from_bytes(peer_xy[32:64], "big")
+    if (y * y - (x * x * x - 3 * x + P256_B)) % P256_P:
+        raise ValueError("peer public key is not on the curve")
+    d = int.from_bytes(os.urandom(40), "big") % (P256_N - 1) + 1
+    qx, qy = _p256_mul(d, P256_G)
+    sx, _ = _p256_mul(d, (x, y))
+    return (qx.to_bytes(32, "big") + qy.to_bytes(32, "big"),
+            hashlib.sha256(sx.to_bytes(32, "big")).digest())
+
+
+# --------------------------------------------------------------------- USB ----
+
+USBDEVFS_BULK = 0xC0185502             # _IOWR('U', 2, struct usbdevfs_bulktransfer)
+USBDEVFS_CLAIMINTERFACE = 0x8004550F   # _IOR('U', 15, unsigned int)
+USBDEVFS_RELEASEINTERFACE = 0x80045510 # _IOR('U', 16, unsigned int)
+USBDEVFS_CLEAR_HALT = 0x80045515       # _IOR('U', 21, unsigned int)
+USBDEVFS_IOCTL = 0xC0105512            # _IOWR('U', 18, struct usbdevfs_ioctl)
+USBDEVFS_DISCONNECT = 0x5516           # _IO('U', 22)
+
+USB_GONE = {errno.ENODEV, errno.ESHUTDOWN, errno.ENOENT, errno.EPROTO, errno.EIO}
+
+
+def gip_endpoints(dev):
+    """(interface number, IN endpoint, OUT endpoint) of the receiver's GIP
+    data interface, from sysfs."""
+    base = os.path.basename(dev)
+    for intf in sorted(glob.glob(os.path.join(dev, base + ":*"))):
+        if read_attr(intf, "bInterfaceClass") != "ff":
+            continue
+        ep_in = ep_out = None
+        for ep in glob.glob(os.path.join(intf, "ep_*")):
+            if read_attr(ep, "type") not in ("Interrupt", "Bulk"):
+                continue
+            addr = int(read_attr(ep, "bEndpointAddress") or "0", 16)
+            if addr & 0x80:
+                ep_in = addr
+            else:
+                ep_out = addr
+        if ep_in is not None and ep_out is not None:
+            return int(read_attr(intf, "bInterfaceNumber") or "0", 16), ep_in, ep_out, intf
+    raise RuntimeError("receiver has no GIP data interface")
+
+
+class UsbLink:
+    """Raw transfers on the receiver's GIP interface through usbfs. Takes the
+    interface away from the kernel driver while open; gives it back on close."""
+
+    def __init__(self, dev, log):
+        self.log = log
+        self.ifnum, self.ep_in, self.ep_out, intf = gip_endpoints(dev)
+        bus, num = int(read_attr(dev, "busnum")), int(read_attr(dev, "devnum"))
+        self.fd = os.open("/dev/bus/usb/%03d/%03d" % (bus, num), os.O_RDWR | os.O_CLOEXEC)
+        try:
+            drv = driver_of(intf)
+            if drv not in ("none", "usbfs"):
+                self._disconnect()
+            fcntl.ioctl(self.fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", self.ifnum))
+            self.taken_from = drv
+        except OSError as e:
+            os.close(self.fd)
+            if e.errno == errno.EBUSY:
+                raise RuntimeError("receiver is in use by another program") from e
+            raise
+        import ctypes
+        self._ctypes = ctypes
+        self.rbuf = ctypes.create_string_buffer(64)
+        self.wbuf = ctypes.create_string_buffer(64)
+
+    def _disconnect(self):
+        try:
+            fcntl.ioctl(self.fd, USBDEVFS_IOCTL,
+                        struct.pack("iiQ", self.ifnum, USBDEVFS_DISCONNECT, 0))
+        except OSError:
+            pass
+
+    def _xfer(self, ep, buf, length, timeout_ms):
+        arg = bytearray(struct.pack("<IIIxxxxQ", ep, length, timeout_ms,
+                                    self._ctypes.addressof(buf)))
+        return fcntl.ioctl(self.fd, USBDEVFS_BULK, arg, True)
+
+    def read(self, timeout_ms):
+        try:
+            n = self._xfer(self.ep_in, self.rbuf, 64, timeout_ms)
+        except OSError as e:
+            if e.errno == errno.ETIMEDOUT:
+                return None
+            if e.errno == errno.EPIPE:
+                fcntl.ioctl(self.fd, USBDEVFS_CLEAR_HALT, struct.pack("I", self.ep_in))
+                return None
+            raise
+        return self.rbuf.raw[:n]
+
+    def write(self, data):
+        self._ctypes.memmove(self.wbuf, bytes(data), len(data))
+        self._xfer(self.ep_out, self.wbuf, len(data), 1000)
+
+    def close(self):
+        try:
+            fcntl.ioctl(self.fd, USBDEVFS_RELEASEINTERFACE, struct.pack("I", self.ifnum))
+        except OSError:
+            pass
+        os.close(self.fd)
+
+
+# --------------------------------------------------------------------- GIP ----
+# Message framing as in xone's bus/protocol.c (GPL-2.0-or-later, Severin von
+# Wnuck-Lipinski): header = command, options, sequence, varint length, padded
+# to an even size, plus a varint chunk offset for chunked messages. Messages
+# over 58 bytes are sent in chunks that the other side acknowledges.
+
+GIP_ACK, GIP_ANNOUNCE, GIP_STATUS, GIP_IDENTIFY = 0x01, 0x02, 0x03, 0x04
+GIP_POWER, GIP_AUTH, GIP_VIRTUAL_KEY, GIP_INPUT = 0x05, 0x06, 0x07, 0x20
+OPT_ACK, OPT_INTERNAL, OPT_CHUNK_START, OPT_CHUNK = 0x10, 0x20, 0x40, 0x80
+PWR_ON, PWR_RESET = 0x00, 0x07
+GIP_MAX_CHUNK = 58
+
+
+def _varint(value):
+    out = bytearray()
+    while True:
+        byte = value & 0x7F
+        value >>= 7
+        out.append(byte | (0x80 if value else 0))
+        if not value:
+            return out
+
+
+def _varint_digits(value):
+    n = 0
+    while value:
+        n += 1
+        value >>= 7
+    return n
+
+
+def gip_encode(cmd, opts, seq, payload, chunk_offset=None, length=None):
+    length = len(payload) if length is None else length
+    out = bytearray([cmd, opts, seq])
+    lb = _varint(length)
+    actual = 3 + len(lb) + (_varint_digits(chunk_offset) if opts & OPT_CHUNK else 0)
+    if actual % 2:
+        lb[-1] |= 0x80
+        lb.append(0)
+    out += lb
+    if opts & OPT_CHUNK:
+        out += _varint(chunk_offset)
+    return bytes(out) + bytes(payload)
+
+
+def _read_varint(buf, i):
+    value = shift = 0
+    for _ in range(4):
+        if i >= len(buf):
+            break
+        b = buf[i]
+        i += 1
+        value |= (b & 0x7F) << shift
+        shift += 7
+        if not b & 0x80:
+            break
+    return value, i
+
+
+GipMsg = collections.namedtuple("GipMsg", "cmd opts seq length offset payload")
+
+
+def gip_decode(buf):
+    msgs = []
+    i = 0
+    while len(buf) - i > 3:
+        cmd, opts, seq = buf[i], buf[i + 1], buf[i + 2]
+        length, j = _read_varint(buf, i + 3)
+        offset = 0
+        if opts & OPT_CHUNK:
+            offset, j = _read_varint(buf, j)
+        if j + length > len(buf):
+            break
+        msgs.append(GipMsg(cmd, opts, seq, length, offset, bytes(buf[j:j + length])))
+        i = j + length
+    return msgs
+
+
+def gip_name(cmd):
+    return {GIP_ACK: "ack", GIP_ANNOUNCE: "announce", GIP_STATUS: "status",
+            GIP_IDENTIFY: "identify", GIP_POWER: "power", GIP_AUTH: "auth",
+            GIP_VIRTUAL_KEY: "xbox-button", GIP_INPUT: "input"}.get(cmd, "cmd%02x" % cmd)
+
+
+# ---------------------------------------------------------------- security ----
+# The GIP security handshake, following xone's auth/auth.c (GPL-2.0-or-later,
+# Severin von Wnuck-Lipinski), which SteamOS's xbox-gip driver also uses.
+
+AUTH_HELLO, AUTH_CLIENT_HELLO, AUTH_CERT = 0x01, 0x02, 0x03
+AUTH_SECRET, AUTH_FINISH, AUTH_CLIENT_FINISH = 0x05, 0x07, 0x08
+AUTH2_HELLO, AUTH2_CLIENT_HELLO, AUTH2_CERT = 0x21, 0x22, 0x23
+AUTH2_CLIENT_PUBKEY, AUTH2_PUBKEY, AUTH2_FINISH, AUTH2_CLIENT_FINISH = 0x24, 0x25, 0x26, 0x27
+AUTH_OPT_ACK, AUTH_OPT_REQUEST, AUTH_OPT_FROM_HOST = 0x01, 0x02, 0x40
+AUTH_TRAILER = bytes(8)
+RSA_KEY_MARKER = b"\x30\x82\x01\x0a"
+
+
+class GipAuth:
+    """Host side of the handshake. send(packet, ack) sends a GIP auth message;
+    note(text) reports progress."""
+
+    def __init__(self, send, note):
+        self.send = send
+        self.note = note
+        self.reset()
+
+    def reset(self):
+        self.transcript = hashlib.sha256()
+        self.version = 1
+        self.last_sent = None
+        self.random_host = self.random_client = b""
+        self.master = b""
+        self.done = False
+        self.error = ""
+
+    def start(self):
+        self.reset()
+        self.random_host = os.urandom(32)
+        self._send_pkt(AUTH_HELLO, self.random_host + bytes(8))
+        self.note("security: hello sent")
+
+    def _send_pkt(self, cmd, payload):
+        data = bytes([cmd, 0x02 if cmd >= AUTH2_HELLO else 0x01]) + \
+            struct.pack(">H", len(payload)) + payload
+        header = bytes([0x00, AUTH_OPT_ACK | AUTH_OPT_FROM_HOST, 0x00, cmd]) + \
+            struct.pack(">H", len(data))
+        self.last_sent = cmd
+        self.transcript.update(data)
+        self.send(header + data + AUTH_TRAILER, True)
+
+    def _request(self, cmd, length):
+        header = bytes([0x00, AUTH_OPT_REQUEST | AUTH_OPT_FROM_HOST, 0x00, cmd]) + \
+            struct.pack(">H", length + 4)
+        self.send(header + AUTH_TRAILER, True)
+
+    def _finished(self, label):
+        return gip_prf(self.master, label, self.transcript.copy().digest(), 32)
+
+    def _send_finish(self):
+        cmd = AUTH2_FINISH if self.version == 2 else AUTH_FINISH
+        self._send_pkt(cmd, self._finished("Host Finished"))
+        self.note("security: host finished sent")
+
+    def _fail(self, why):
+        self.error = why
+        self.note("security FAILED: " + why)
+
+    def handle(self, pkt):
+        if len(pkt) < 6:
+            return self._fail("short packet")
+        context, options, error, cmd = pkt[0], pkt[1], pkt[2], pkt[3]
+        if context != 0x00:
+            return
+        if error:
+            return self._fail("device reported error 0x%02x for command 0x%02x" % (error, cmd))
+        if options & AUTH_OPT_ACK:
+            if cmd != 0x01:
+                return self._fail("device rejected the handshake (0x%02x)" % cmd)
+            return self._on_ack()
+        if len(pkt) < 10:
+            return self._fail("short data packet")
+        if cmd != pkt[6]:
+            self.note("security: device wants version 2, restarting")
+            self.reset()
+            self.version = 2
+            self.random_host = os.urandom(32)
+            self._send_pkt(AUTH2_HELLO, self.random_host + bytes(4))
+            return
+        follow_up = self._dispatch(pkt[6], pkt[10:])
+        self.transcript.update(pkt[6:])
+        if follow_up:
+            follow_up()
+
+    def _on_ack(self):
+        step = {AUTH2_HELLO: lambda: self._request(AUTH2_CLIENT_HELLO, 172),
+                AUTH2_PUBKEY: self._send_finish,
+                AUTH2_FINISH: lambda: self._request(AUTH2_CLIENT_FINISH, 64),
+                AUTH_HELLO: lambda: self._request(AUTH_CLIENT_HELLO, 80),
+                AUTH_SECRET: self._send_finish,
+                AUTH_FINISH: lambda: self._request(AUTH_CLIENT_FINISH, 64)}.get(self.last_sent)
+        if step is None:
+            return self._fail("unexpected acknowledgement")
+        step()
+
+    def _dispatch(self, cmd, data):
+        if cmd in (AUTH_CLIENT_HELLO, AUTH2_CLIENT_HELLO):
+            if len(data) < (80 if cmd == AUTH_CLIENT_HELLO else 172):
+                return self._fail("short client hello")
+            self.random_client = data[:32]
+            self.note("security: device hello received (version %d)" % self.version)
+            if cmd == AUTH_CLIENT_HELLO:
+                self._request(AUTH_CERT, 1024)
+            else:
+                self._request(AUTH2_CERT, 768)
+        elif cmd == AUTH_CERT:
+            at = data.find(RSA_KEY_MARKER)
+            if at < 0 or at + 270 > len(data):
+                return self._fail("no RSA key in the certificate (%d bytes)" % len(data))
+            key = data[at:at + 270]
+            self.note("security: certificate received (%d bytes)" % len(data))
+            return lambda: self._exchange_rsa(key)
+        elif cmd == AUTH2_CERT:
+            if len(data) < 768:
+                return self._fail("short certificate")
+            self.note("security: certificate received (%d bytes)" % len(data))
+            self._request(AUTH2_CLIENT_PUBKEY, 128)
+        elif cmd == AUTH2_CLIENT_PUBKEY:
+            if len(data) < 128:
+                return self._fail("short public key")
+            peer = data[:64]
+            return lambda: self._exchange_ecdh(peer)
+        elif cmd in (AUTH_CLIENT_FINISH, AUTH2_CLIENT_FINISH):
+            if len(data) < 32:
+                return self._fail("short finish")
+            if data[:32] != self._finished("Device Finished"):
+                self.note("security: device finished does not match (continuing anyway)")
+            else:
+                self.note("security: device finished verified")
+            return self._complete
+        else:
+            self.note("security: unexpected message 0x%02x" % cmd)
+        return None
+
+    def _exchange_rsa(self, key):
+        pms = os.urandom(48)
+        try:
+            encrypted = rsa_encrypt_pkcs1(key, pms)
+        except ValueError as e:
+            return self._fail(str(e))
+        self.master = gip_prf(pms, "Master Secret", self.random_host + self.random_client, 48)
+        self._send_pkt(AUTH_SECRET, encrypted)
+        self.note("security: secret sent")
+
+    def _exchange_ecdh(self, peer):
+        try:
+            ours, secret = p256_ecdh(peer)
+        except ValueError as e:
+            return self._fail(str(e))
+        self.master = gip_prf(secret, "Master Secret", self.random_host + self.random_client, 48)
+        self._send_pkt(AUTH2_PUBKEY, ours)
+        self.note("security: key exchange sent")
+
+    def _complete(self):
+        self.send(bytes([0x01, 0x00]), False)      # control context: complete
+        self.done = True
+        self.note("security: COMPLETE")
+
+
+class GipSession:
+    """GIP framing on top of a USB link: sequence numbers, acknowledgements,
+    chunked send and receive, and dispatch of what the guitar sends."""
+
+    def __init__(self, link, trace=None):
+        self.link = link
+        self.trace = trace
+        self.seq = int.from_bytes(os.urandom(1), "big")   # don't repeat the driver's numbers
+        self.out_chunk = None          # (cmd, opts, seq, data) waiting for acks
+        self.in_chunks = {}            # cmd -> bytearray being received
+        self.in_total = {}
+
+    def _next_seq(self):
+        self.seq = self.seq % 255 + 1
+        return self.seq
+
+    def _write(self, raw):
+        if self.trace:
+            self.trace("out " + raw.hex(" "))
+        self.link.write(raw)
+
+    def send(self, cmd, payload, ack=False, internal=True):
+        opts = (OPT_INTERNAL if internal else 0) | (OPT_ACK if ack else 0)
+        seq = self._next_seq()
+        if len(payload) <= GIP_MAX_CHUNK:
+            self._write(gip_encode(cmd, opts, seq, payload))
+            return
+        opts |= OPT_ACK | OPT_CHUNK_START | OPT_CHUNK
+        self._write(gip_encode(cmd, opts, seq, payload[:GIP_MAX_CHUNK], chunk_offset=len(payload)))
+        self.out_chunk = (cmd, opts & ~(OPT_ACK | OPT_CHUNK_START), seq, bytes(payload))
+
+    def _send_remaining(self, offset):
+        cmd, opts, seq, data = self.out_chunk
+        left = len(data) - offset
+        for _ in range(5):
+            if left <= 0:
+                break
+            o = opts | (OPT_ACK if left <= GIP_MAX_CHUNK else 0)
+            size = min(left, GIP_MAX_CHUNK)
+            start = len(data) - left
+            self._write(gip_encode(cmd, o, seq, data[start:start + size], chunk_offset=start))
+            left -= size
+
+    def _acknowledge(self, m, received, remaining=0):
+        payload = bytes([0x00, m.cmd, OPT_INTERNAL]) + struct.pack("<HHH", received, 0, remaining)
+        self._write(gip_encode(GIP_ACK, OPT_INTERNAL, m.seq, payload))
+
+    def _on_ack(self, payload):
+        if self.out_chunk is None or len(payload) < 9 or payload[1] != self.out_chunk[0]:
+            return
+        received = struct.unpack_from("<H", payload, 3)[0]
+        cmd, opts, seq, data = self.out_chunk
+        if received < len(data):
+            self._send_remaining(received)
+        else:
+            self.out_chunk = None
+            self._write(gip_encode(cmd, opts, seq, b"", chunk_offset=len(data), length=0))
+
+    def receive(self, raw):
+        """Complete messages in a USB transfer, as (cmd, opts, payload)."""
+        if self.trace:
+            self.trace("in  " + raw.hex(" "))
+        done = []
+        for m in gip_decode(raw):
+            if m.opts & OPT_CHUNK:
+                if m.opts & OPT_CHUNK_START:
+                    self.in_total[m.cmd] = m.offset
+                    self.in_chunks[m.cmd] = bytearray(m.offset)
+                    m = m._replace(offset=0)
+                buf = self.in_chunks.get(m.cmd)
+                if buf is None:
+                    continue
+                if m.length:
+                    end = m.offset + m.length
+                    if end > len(buf):
+                        continue
+                    buf[m.offset:end] = m.payload
+                    if m.opts & OPT_ACK or end == len(buf):
+                        self._acknowledge(m, end, len(buf) - end)
+                    continue
+                done.append((m.cmd, m.opts, bytes(self.in_chunks.pop(m.cmd))))
+                self.in_total.pop(m.cmd, None)
+                continue
+            if m.opts & OPT_ACK:
+                self._acknowledge(m, m.length)
+            if m.cmd == GIP_ACK and m.opts & OPT_INTERNAL:
+                self._on_ack(m.payload)
+                continue
+            done.append((m.cmd, m.opts, m.payload))
+        return done
+
+
+# ------------------------------------------------------------ own receiver ----
+
+
+class OwnReceiver(threading.Thread):
+    """Takes one Xbox Riffmaster receiver from the kernel driver, runs the
+    GIP start-up and security handshake itself, and mirrors the guitar as a
+    virtual PS4 Riffmaster."""
+
+    def __init__(self, dev, slot, opts, log, link_factory=UsbLink,
+                 guitar_factory=VirtualGuitar, trace=None):
+        super().__init__(daemon=True)
+        self.dev = dev
+        self.port = os.path.basename(dev)
+        self.slot = slot
+        self.opts = opts
+        self.log = log
+        self.link_factory = link_factory
+        self.guitar_factory = guitar_factory
+        self.trace = trace
+        self.stop_event = threading.Event()
+        self.state = GuitarState("guitar", opts.swap_whammy_tilt)
+        self.guide = False
+        self.phase = "starting"
+        self.inputs = 0
+        self.failed = False
+        self.error = ""
+        self.connected = False      # receiving input
+
+    def stop(self):
+        self.stop_event.set()
+
+    def note(self, text):
+        self.log("guitar %d (%s): %s" % (self.slot, self.port, text))
+
+    def run(self):
+        link = guitar = None
+        try:
+            link = self.link_factory(self.dev, self.log)
+            self.note("took receiver over from driver '%s'" % link.taken_from)
+            guitar = self.guitar_factory(self.slot, self.log)
+            self.note("virtual PS4 guitar is %s" % guitar.node)
+            self._run(link, guitar)
+        except OSError as e:
+            if e.errno in USB_GONE:
+                self.note("receiver gone (guitar switched off or unplugged)")
+            else:
+                self.failed, self.error = True, str(e)
+                self.note("error: %s" % e)
+        except Exception as e:  # keep the service alive whatever happens
+            self.failed, self.error = True, str(e)
+            self.note("error: %s" % e)
+        finally:
+            if guitar:
+                guitar.close()
+            if link:
+                link.close()
+
+    def _run(self, link, guitar):
+        session = GipSession(link, self.trace)
+        auth = GipAuth(lambda pkt, ack: session.send(GIP_AUTH, pkt, ack=ack), self.note)
+        counter = 0
+        attempt = 0
+        guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
+
+        def begin(how):
+            nonlocal deadline
+            session.out_chunk = None          # forget half-sent messages from a failed try
+            session.in_chunks.clear()
+            self.phase = "handshake"
+            if how == "reset-auth":
+                session.send(GIP_AUTH, bytes([0x01, 0x01]))       # control: reset
+            if how == "power-reset":
+                self.phase = "waiting for announce"
+                session.send(GIP_POWER, bytes([PWR_RESET]))
+                deadline = time.monotonic() + 4
+                return
+            if how == "identify":
+                self.phase = "identify"
+                session.send(GIP_IDENTIFY, b"")
+                deadline = time.monotonic() + 4
+                return
+            session.send(GIP_POWER, bytes([PWR_ON]))
+            auth.start()
+            deadline = time.monotonic() + 4
+
+        strategies = ["plain", "reset-auth", "power-reset", "identify"]
+        deadline = 0.0
+        begin("plain")
+        while not self.stop_event.is_set():
+            raw = link.read(50)
+            now = time.monotonic()
+            if raw is None:
+                if not auth.done and not self.connected and now > deadline:
+                    attempt += 1
+                    how = strategies[attempt % len(strategies)]
+                    self.note("no progress, retrying (%s)" % how)
+                    begin(how)
+                continue
+            if not auth.done and not self.connected:
+                deadline = max(deadline, now + 2)   # the guitar is talking: give it time
+            for cmd, opts, payload in session.receive(raw):
+                if cmd == GIP_ANNOUNCE:
+                    self.note("guitar announced itself, identifying")
+                    self.phase = "identify"
+                    session.send(GIP_IDENTIFY, b"")
+                    deadline = now + 4
+                elif cmd == GIP_IDENTIFY:
+                    self.note("identified (%d bytes), starting handshake" % len(payload))
+                    begin("plain")
+                elif cmd == GIP_AUTH:
+                    auth.handle(payload)
+                    if auth.done:
+                        self.phase = "ready"
+                    elif auth.error:
+                        deadline = now        # retry right away
+                    else:
+                        deadline = now + 4
+                elif cmd == GIP_VIRTUAL_KEY and len(payload) >= 2 and payload[1] == 0x5B:
+                    self.guide = bool(payload[0])
+                    counter += 1
+                    self.state.keys.discard(BTN_MODE)
+                    if self.guide:
+                        self.state.keys.add(BTN_MODE)
+                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
+                elif cmd == GIP_INPUT and not opts & OPT_INTERNAL:
+                    if not self.connected:
+                        self.connected = True
+                        self.phase = "ready"
+                        self.note("receiving input - the guitar works")
+                    self.inputs += 1
+                    self.state.set_gip_input(payload, self.guide)
+                    counter += 1
+                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain))
+                elif cmd == GIP_STATUS and payload and not payload[0] & 0x80:
+                    self.note("guitar reports it disconnected")
+
+
+# ------------------------------------------------------------- own bridge ----
+
+
+class Trace:
+    """Writes every USB packet to a file, for troubleshooting."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.start = time.monotonic()
+        self.f = open(path, "w")
+        self.lines = 0
+
+    def for_guitar(self, slot):
+        def write(text):
+            with self.lock:
+                if self.lines < 20000:
+                    self.f.write("%8.3f g%d %s\n" % (time.monotonic() - self.start, slot, text))
+                    self.lines += 1
+                    self.f.flush()
+        return write
+
+    def close(self):
+        self.f.close()
+
+
+def run_own(opts, log, show=False, test_seconds=0, trace=None,
+            receiver_factory=OwnReceiver, scan=scan_receivers):
+    """Bridge that runs the guitar protocol itself (default)."""
+    stop = threading.Event()
+
+    def on_signal(signum, frame):
+        stop.set()
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, on_signal)
+
+    log("riff_bridge %s started, kernel %s. Switch your Xbox Riffmaster guitars on." % (
+        VERSION, os.uname().release))
+    receivers = {}
+    retry_after = {}
+    over_limit = set()
+    last_seen = {}
+    drawn = 0
+    next_scan = 0.0
+    ends = time.monotonic() + test_seconds if test_seconds else None
+    if show:
+        log.capture = True
+        print("Live view. Press Ctrl+C to stop.\n")
+    try:
+        while not stop.is_set():
+            now = time.monotonic()
+            if ends and now > ends:
+                break
+            if now >= next_scan:
+                next_scan = now + 0.25
+                for dev, r in list(receivers.items()):
+                    if not r.is_alive():
+                        del receivers[dev]
+                        if r.failed:
+                            retry_after[dev] = now + 3
+                for dev in scan():
+                    if dev in receivers or retry_after.get(dev, 0) > now:
+                        continue
+                    used = {r.slot for r in receivers.values()}
+                    slot = next(n for n in range(1, 100) if n not in used)
+                    if slot > opts.max_guitars:
+                        if dev not in over_limit:
+                            over_limit.add(dev)
+                            log("receiver %s ignored: already using %d guitars" % (
+                                os.path.basename(dev), opts.max_guitars))
+                        continue
+                    r = receiver_factory(dev, slot, opts, log,
+                                         trace=trace.for_guitar(slot) if trace else None)
+                    receivers[dev] = r
+                    r.start()
+            if test_seconds:
+                for r in receivers.values():
+                    if r.connected:
+                        line = describe(r.state)
+                        if last_seen.get(r.slot) != line:
+                            last_seen[r.slot] = line
+                            log("guitar %d: %s" % (r.slot, line))
+                stop.wait(0.05)
+            elif show:
+                lines = []
+                for r in sorted(receivers.values(), key=lambda r: r.slot):
+                    if r.connected:
+                        lines.append("Guitar %d: %s" % (r.slot, describe(r.state)))
+                        lines.append("   receiver %s, pickup %d, %d reports" % (
+                            r.port, r.state.pickup, r.inputs))
+                    else:
+                        lines.append("Guitar %d: receiver %s - %s" % (r.slot, r.port, r.phase))
+                if not receivers:
+                    lines.append("No guitar yet. Switch your Xbox Riffmaster on (its receiver "
+                                 "only appears while the guitar is on).")
+                lines.append("")
+                lines.extend(log.lines)
+                out = "\x1b[%dA" % drawn if drawn else ""
+                out += "".join("\x1b[2K%s\n" % line[:160] for line in lines) + "\x1b[J"
+                sys.stdout.write(out)
+                sys.stdout.flush()
+                drawn = len(lines)
+                stop.wait(0.1)
+            else:
+                stop.wait(max(next_scan - time.monotonic(), 0.05))
+    finally:
+        for r in receivers.values():
+            r.stop()
+        for r in receivers.values():
+            r.join(timeout=3)
+        log.capture = False
+        log("riff_bridge stopped")
 
 
 # ----------------------------------------------------------------- mirror ----
@@ -831,6 +1654,8 @@ def cmd_install(opts):
     flags = "--tilt-gain %g --max-guitars %d" % (opts.tilt_gain, opts.max_guitars)
     if opts.swap_whammy_tilt:
         flags += " --swap-whammy-tilt"
+    if opts.kernel_driver:
+        flags += " --kernel-driver"
     with open(SERVICE_PATH, "w") as f:
         f.write("[Unit]\n"
                 "Description=Riffmaster bridge: Xbox Riffmaster as PS4 Riffmaster for Stage Tour\n"
@@ -1060,8 +1885,44 @@ def cmd_run(opts, show=False):
         return 1
     was_active = pause_service() if show else False
     try:
-        run_bridge(opts, Log(), show=show)
+        if opts.kernel_driver:
+            run_bridge(opts, Log(), show=show)
+        else:
+            run_own(opts, Log(), show=show)
     finally:
+        resume_service(was_active)
+    return 0
+
+
+def trace_path():
+    user = os.environ.get("SUDO_USER") or "deck"
+    home = os.path.expanduser("~" + user)
+    return os.path.join(home if os.path.isdir(home) else "/tmp", "riff_trace.txt")
+
+
+def cmd_test(opts):
+    """Run the bridge for a while with step-by-step messages and a full USB
+    trace written to a file."""
+    need_root()
+    if not os.path.exists(UHID_PATH):
+        print("/dev/uhid is missing, the bridge can't create virtual guitars here.")
+        return 1
+    was_active = pause_service()
+    path = trace_path()
+    trace = Trace(path)
+    print(">>> Switch the guitars ON now. Once a guitar says 'the guitar works', press frets,")
+    print(">>> strum, push the whammy and tilt. Runs %d s (Ctrl+C stops early)." % opts.seconds)
+    try:
+        run_own(opts, Log(), test_seconds=opts.seconds, trace=trace)
+    finally:
+        trace.close()
+        try:
+            user = os.environ.get("SUDO_USER")
+            if user:
+                shutil.chown(path, user, user)
+        except (OSError, LookupError):
+            pass
+        print("Full USB trace saved to %s" % path)
         resume_service(was_active)
     return 0
 
@@ -1070,15 +1931,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", default="run",
-                        choices=["install", "uninstall", "status", "show", "diag", "run"])
+                        choices=["install", "uninstall", "status", "show", "test", "diag", "run"])
     parser.add_argument("--tilt-gain", type=float, default=1.0)
     parser.add_argument("--swap-whammy-tilt", action="store_true")
     parser.add_argument("--max-guitars", type=int, default=4)
     parser.add_argument("--wait", type=int, default=30,
                         help="diag: seconds to watch while you switch the guitars on")
+    parser.add_argument("--seconds", type=int, default=60, help="test: how long to run")
+    parser.add_argument("--kernel-driver", action="store_true",
+                        help="use the kernel driver's guitar devices instead of talking "
+                             "to the receivers directly")
     opts = parser.parse_args(argv)
     commands = {"install": cmd_install, "uninstall": cmd_uninstall,
-                "status": cmd_status, "diag": cmd_diag}
+                "status": cmd_status, "diag": cmd_diag, "test": cmd_test}
     if opts.command in commands:
         return commands[opts.command](opts)
     return cmd_run(opts, show=(opts.command == "show"))
