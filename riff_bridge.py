@@ -17,6 +17,7 @@ Commands (all need sudo):
   uninstall   stop and remove everything that install added
   status      show whether the service runs and its recent log
   show        live view of what each guitar sends (pauses the service)
+  diag        report how each receiver is set up and whether its guitar answers
   run         run the bridge in this window (what the service runs)
 
 Options for install, run and show:
@@ -45,7 +46,7 @@ import sys
 import threading
 import time
 
-VERSION = "1"
+VERSION = "2"
 
 XBOX_VID, XBOX_PID = 0x0E6F, 0x0248   # Xbox Riffmaster receiver
 PS4_VID, PS4_PID = 0x0E6F, 0x024A     # PS4 Riffmaster receiver (what we pretend to be)
@@ -118,41 +119,95 @@ def scan_receivers():
     return found
 
 
+def scan_vendor_devices(vid=XBOX_VID):
+    """[(sysfs path, product id, product name)] of all USB devices from PDP."""
+    out = []
+    for dev in sorted(glob.glob(os.path.join(SYSFS_USB, "*"))):
+        if ":" not in os.path.basename(dev) and read_attr(dev, "idVendor") == "%04x" % vid:
+            out.append((dev, read_attr(dev, "idProduct"), read_attr(dev, "product")))
+    return out
+
+
+EP_TYPES = {0: "ctrl", 1: "isoc", 2: "bulk", 3: "int"}
+
+
+def parse_usb_descriptors(raw):
+    """Interfaces (every alternate setting) from a device's raw 'descriptors'
+    file: [{number, alt, cls, sub, proto, endpoints: [(addr, type, maxp)]}].
+    Unlike the ep_* folders in sysfs this also covers alternate settings that
+    are not active."""
+    intfs = []
+    i = 0
+    while i + 2 <= len(raw):
+        length, dtype = raw[i], raw[i + 1]
+        if length < 2:
+            break
+        d = raw[i:i + length]
+        if dtype == 0x04 and length >= 9:
+            intfs.append({"number": d[2], "alt": d[3], "cls": d[5], "sub": d[6],
+                          "proto": d[7], "endpoints": []})
+        elif dtype == 0x05 and length >= 7 and intfs:
+            intfs[-1]["endpoints"].append((d[2], d[3] & 0x03, d[4] | (d[5] << 8)))
+        i += length
+    return intfs
+
+
+def read_descriptors(dev):
+    try:
+        with open(os.path.join(dev, "descriptors"), "rb") as f:
+            return parse_usb_descriptors(f.read())
+    except OSError:
+        return []
+
+
 def find_gip_interface(dev):
-    """(interface path, number, IN endpoint, OUT endpoint, max packet) of the
-    vendor interface with an interrupt IN and OUT endpoint."""
+    """The receiver's GIP data interface: a vendor interface (in any alternate
+    setting) with an IN and an OUT endpoint, interrupt or bulk. Returns a dict
+    with path, number, alt, ep_in, ep_out, maxp and kind."""
+    config = read_attr(dev, "bConfigurationValue") or "1"
     base = os.path.basename(dev)
     candidates = []
-    for intf in sorted(glob.glob(os.path.join(dev, base + ":*"))):
-        if read_attr(intf, "bInterfaceClass") != "ff":
+    for intf in read_descriptors(dev):
+        if intf["cls"] != 0xFF:
             continue
-        ep_in = ep_out = None
-        maxp = 64
-        for ep in glob.glob(os.path.join(intf, "ep_*")):
-            if read_attr(ep, "type") != "Interrupt":
-                continue
-            addr = int(read_attr(ep, "bEndpointAddress") or "0", 16)
-            if addr & 0x80:
-                ep_in = addr
-                maxp = int(read_attr(ep, "wMaxPacketSize") or "40", 16) or 64
-            else:
-                ep_out = addr
-        if ep_in is None or ep_out is None:
+        ins = [e for e in intf["endpoints"] if e[0] & 0x80 and e[1] in (2, 3)]
+        outs = [e for e in intf["endpoints"] if not e[0] & 0x80 and e[1] in (2, 3)]
+        if not ins or not outs:
             continue
-        preferred = (read_attr(intf, "bInterfaceSubClass") == "47"
-                     and read_attr(intf, "bInterfaceProtocol") == "d0")
-        number = int(read_attr(intf, "bInterfaceNumber") or "0", 16)
-        candidates.append((not preferred, number, intf, ep_in, ep_out, maxp))
+        preferred = intf["sub"] == 0x47 and intf["proto"] == 0xD0
+        candidates.append(((not preferred, intf["number"], intf["alt"]), {
+            "path": os.path.join(dev, "%s:%s.%d" % (base, config, intf["number"])),
+            "number": intf["number"], "alt": intf["alt"],
+            "ep_in": ins[0][0], "ep_out": outs[0][0], "maxp": ins[0][2] or 64,
+            "kind": "interrupt" if ins[0][1] == 3 else "bulk"}))
     if not candidates:
-        raise RuntimeError("no usable interface found on the receiver")
-    candidates.sort()
-    _, number, intf, ep_in, ep_out, maxp = candidates[0]
-    return intf, number, ep_in, ep_out, maxp
+        raise RuntimeError("receiver has no usable USB interface (see: diag)")
+    candidates.sort(key=lambda c: c[0])
+    return candidates[0][1]
+
+
+def usb_node(dev):
+    return "/dev/bus/usb/%03d/%03d" % (int(read_attr(dev, "busnum") or 0),
+                                       int(read_attr(dev, "devnum") or 0))
+
+
+def usb_node_users(node):
+    """Names of the programs that have a USB device node open."""
+    users = set()
+    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
+        try:
+            for fd in os.listdir(fd_dir):
+                if os.readlink(os.path.join(fd_dir, fd)) == node:
+                    users.add(read_attr(os.path.dirname(fd_dir), "comm"))
+        except OSError:
+            continue
+    return users
 
 
 # -------------------------------------------------------------------- USB ----
 
 USBDEVFS_BULK = 0xC0185502             # _IOWR('U', 2, struct usbdevfs_bulktransfer)
+USBDEVFS_SETINTERFACE = 0x80085504     # _IOR('U', 4, struct usbdevfs_setinterface)
 USBDEVFS_CLAIMINTERFACE = 0x8004550F   # _IOR('U', 15, unsigned int)
 USBDEVFS_RELEASEINTERFACE = 0x80045510 # _IOR('U', 16, unsigned int)
 USBDEVFS_CLEAR_HALT = 0x80045515       # _IOR('U', 21, unsigned int)
@@ -169,30 +224,47 @@ class UsbLink:
     def __init__(self, dev, log):
         self.dev = dev
         self.log = log
-        bus, num = int(read_attr(dev, "busnum")), int(read_attr(dev, "devnum"))
-        self.node = "/dev/bus/usb/%03d/%03d" % (bus, num)
-        self.intf, self.ifnum, self.ep_in, self.ep_out, maxp = find_gip_interface(dev)
+        self.node = usb_node(dev)
+        info = find_gip_interface(dev)
+        self.intf, self.ifnum, self.alt = info["path"], info["number"], info["alt"]
+        self.ep_in, self.ep_out, self.kind = info["ep_in"], info["ep_out"], info["kind"]
         self.fd = os.open(self.node, os.O_RDWR | os.O_CLOEXEC)
         try:
-            drv = driver_of(self.intf)
-            if drv not in ("none", "usbfs"):
-                log("receiver %s: detaching kernel driver %s" % (os.path.basename(dev), drv))
-                arg = struct.pack("iiQ", self.ifnum, USBDEVFS_DISCONNECT, 0)
-                try:
-                    fcntl.ioctl(self.fd, USBDEVFS_IOCTL, arg)
-                except OSError:
-                    pass
-            try:
-                fcntl.ioctl(self.fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", self.ifnum))
-            except OSError as e:
-                if e.errno == errno.EBUSY:
-                    raise RuntimeError("receiver is in use by another program") from e
-                raise
+            self._claim()
+            if self.alt:
+                fcntl.ioctl(self.fd, USBDEVFS_SETINTERFACE, struct.pack("II", self.ifnum, self.alt))
         except BaseException:
             os.close(self.fd)
             raise
-        self.rbuf = ctypes.create_string_buffer(max(64, maxp))
+        self.rbuf = ctypes.create_string_buffer(max(64, info["maxp"]))
         self.wbuf = ctypes.create_string_buffer(64)
+
+    def _detach(self):
+        arg = struct.pack("iiQ", self.ifnum, USBDEVFS_DISCONNECT, 0)
+        try:
+            fcntl.ioctl(self.fd, USBDEVFS_IOCTL, arg)
+        except OSError:
+            pass
+
+    def _claim(self):
+        """Claim the GIP interface, taking it from a kernel driver if needed."""
+        drv = driver_of(self.intf)
+        if drv not in ("none", "usbfs"):
+            self.log("receiver %s: detaching kernel driver %s" % (os.path.basename(self.dev), drv))
+            self._detach()
+        for attempt in range(3):
+            try:
+                fcntl.ioctl(self.fd, USBDEVFS_CLAIMINTERFACE, struct.pack("I", self.ifnum))
+                return
+            except OSError as e:
+                if e.errno != errno.EBUSY or attempt == 2:
+                    if e.errno == errno.EBUSY:
+                        users = usb_node_users(self.node) - {"python3", "python"}
+                        raise RuntimeError("receiver is in use by %s" % (
+                            ", ".join(sorted(users)) or "a kernel driver")) from e
+                    raise
+                self._detach()          # someone took it back: take it over again
+                time.sleep(0.2)
 
     def _xfer(self, ep, buf, length, timeout_ms):
         arg = bytearray(struct.pack("<IIIxxxxQ", ep, length, timeout_ms, ctypes.addressof(buf)))
@@ -481,6 +553,7 @@ class Receiver(threading.Thread):
         self.guitar_factory = guitar_factory
         self.stop_event = threading.Event()
         self.failed = False
+        self.error = ""
         self.payload = b""
         self.guide = False
         self.connected = False
@@ -509,10 +582,10 @@ class Receiver(threading.Thread):
             if e.errno in GONE_ERRORS:
                 self.log("%s: receiver unplugged" % name)
             else:
-                self.failed = True
+                self.failed, self.error = True, str(e)
                 self.log("%s: error: %s" % (name, e))
         except Exception as e:  # keep the service alive whatever happens
-            self.failed = True
+            self.failed, self.error = True, str(e)
             self.log("%s: error: %s" % (name, e))
         finally:
             if guitar:
@@ -605,7 +678,9 @@ def run_bridge(opts, log, show=False, receiver_factory=Receiver, scan=scan_recei
         VERSION, os.uname().release))
     receivers = {}
     retry_after = {}
+    problems = {}              # receiver path -> (slot, error) of the last failed try
     too_many_logged = set()
+    others = []
     drawn = 0
     next_scan = 0.0
     if show:
@@ -621,7 +696,13 @@ def run_bridge(opts, log, show=False, receiver_factory=Receiver, scan=scan_recei
                         del receivers[dev]
                         if r.failed:
                             retry_after[dev] = now + 5
+                            problems[dev] = (r.slot, r.error)
                 present = scan()
+                for dev in list(problems):
+                    if dev not in present:
+                        del problems[dev]
+                if show:
+                    others = [d for d in scan_vendor_devices() if d[1] != "%04x" % XBOX_PID]
                 for dev in present:
                     if dev in receivers or retry_after.get(dev, 0) > now:
                         continue
@@ -641,8 +722,14 @@ def run_bridge(opts, log, show=False, receiver_factory=Receiver, scan=scan_recei
                 for r in sorted(receivers.values(), key=lambda r: r.slot):
                     lines.append("Guitar %d: %s" % (r.slot, describe(r.payload, r.guide)))
                     lines.append("   raw %s" % r.payload[:14].hex(" "))
+                for dev, (slot, err) in sorted(problems.items()):
+                    if dev not in receivers:
+                        lines.append("Guitar %d: PROBLEM: %s (retrying)" % (slot, err))
                 if not lines:
                     lines.append("No Xbox Riffmaster receiver found yet.")
+                    for dev, pid, product in others:
+                        lines.append("(other PDP device: %s 0e6f:%s \"%s\")" % (
+                            os.path.basename(dev), pid, product))
                 lines.append("")
                 lines.extend(log.lines)
                 out = "\x1b[%dA" % drawn if drawn else ""
@@ -739,8 +826,7 @@ def cmd_status(opts):
         print("Receivers: none plugged in")
     for dev in devs:
         try:
-            intf = find_gip_interface(dev)[0]
-            drv = driver_of(intf)
+            drv = driver_of(find_gip_interface(dev)["path"])
         except RuntimeError:
             drv = "no usable interface"
         print("Receiver %s: driver %s" % (os.path.basename(dev), drv))
@@ -750,6 +836,66 @@ def cmd_status(opts):
                              capture_output=True, text=True, check=False).stdout
         for line in out.strip().splitlines():
             print("  " + line)
+    return 0
+
+
+def cmd_diag(opts):
+    """Show how each receiver is set up, then switch its guitar on and listen."""
+    need_root()
+    print("riff_bridge %s diag   kernel %s   /dev/uhid %s" % (
+        VERSION, os.uname().release, "ok" if os.path.exists(UHID_PATH) else "MISSING"))
+    found = scan_vendor_devices()
+    print("PDP USB devices: %s" % ("" if found else "none"))
+    for dev, pid, product in found:
+        print("  %s  0e6f:%s  \"%s\"" % (os.path.basename(dev), pid, product))
+    was_active = service_active()
+    if was_active:
+        systemctl("stop", SERVICE)
+    try:
+        for dev in scan_receivers():
+            base = os.path.basename(dev)
+            print("%s: Xbox Riffmaster receiver, speed %s" % (base, read_attr(dev, "speed")))
+            config = read_attr(dev, "bConfigurationValue") or "1"
+            for intf in read_descriptors(dev):
+                path = os.path.join(dev, "%s:%s.%d" % (base, config, intf["number"]))
+                eps = ", ".join("0x%02x %s %s %d" % (a, "in" if a & 0x80 else "out",
+                                                     EP_TYPES[t], m)
+                                for a, t, m in intf["endpoints"]) or "no endpoints"
+                print("  if%d alt%d  %02x/%02x/%02x  driver %s  %s" % (
+                    intf["number"], intf["alt"], intf["cls"], intf["sub"], intf["proto"],
+                    driver_of(path) if intf["alt"] == 0 else "-", eps))
+            try:
+                info = find_gip_interface(dev)
+            except RuntimeError as e:
+                print("  %s" % e)
+                continue
+            print("  GIP interface: if%d alt%d, %s, in 0x%02x out 0x%02x" % (
+                info["number"], info["alt"], info["kind"], info["ep_in"], info["ep_out"]))
+            try:
+                link = UsbLink(dev, print)
+            except Exception as e:
+                print("  OPEN FAILED: %s" % e)
+                continue
+            try:
+                print("  sending power on, listening 5 s (press a few frets)...")
+                link.write(bytes([GIP_POWER, OPT_INTERNAL, 1, 0x01, 0x00]))
+                got = 0
+                end = time.monotonic() + 5
+                while time.monotonic() < end:
+                    data = link.read(200)
+                    if data is None:
+                        continue
+                    got += 1
+                    if got <= 15:
+                        print("  rx %s" % data[:32].hex(" "))
+                print("  %d packets received" % got if got else "  NOTHING received")
+            except OSError as e:
+                print("  USB error: %s" % e)
+            finally:
+                link.close()
+    finally:
+        if was_active:
+            systemctl("start", SERVICE)
     return 0
 
 
@@ -776,7 +922,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", nargs="?", default="run",
-                        choices=["install", "uninstall", "status", "show", "run"])
+                        choices=["install", "uninstall", "status", "show", "diag", "run"])
     parser.add_argument("--tilt-gain", type=float, default=1.0)
     parser.add_argument("--max-guitars", type=int, default=4)
     parser.add_argument("--debug", action="store_true")
@@ -787,6 +933,8 @@ def main(argv=None):
         return cmd_uninstall(opts)
     if opts.command == "status":
         return cmd_status(opts)
+    if opts.command == "diag":
+        return cmd_diag(opts)
     return cmd_run(opts, show=(opts.command == "show"))
 
 
