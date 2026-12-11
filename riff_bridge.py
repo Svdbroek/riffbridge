@@ -27,6 +27,8 @@ Options for install, run and show:
   --swap-whammy-tilt     use if pushing the whammy moves "tilt" in the live view
   --solo-as-frets        solo frets act as the normal frets (Stage Tour has no
                          solo frets of its own)
+  --swap-blue-yellow     swap the blue and yellow frets, for a game that reads
+                         them reversed
   --max-guitars N        how many guitars to use at most (default 4)
   --kernel-driver        read the kernel driver's guitar devices instead (for
                          when SteamOS's driver handles these guitars itself)
@@ -52,7 +54,7 @@ import sys
 import threading
 import time
 
-VERSION = "8"
+VERSION = "9"
 
 XBOX_VID, XBOX_PID = 0x0E6F, 0x0248   # Xbox Riffmaster receiver
 PS4_VID, PS4_PID = 0x0E6F, 0x024A     # PS4 Riffmaster receiver (what we pretend to be)
@@ -394,7 +396,17 @@ _HAT = {(1, 0, 0, 0): 0, (1, 0, 0, 1): 1, (0, 0, 0, 1): 2, (0, 1, 0, 1): 3,
         (0, 1, 0, 0): 4, (0, 1, 1, 0): 5, (0, 0, 1, 0): 6, (1, 0, 1, 0): 7}
 
 
-def ps4_report(st, counter, tilt_gain=1.0, solo_as_frets=False):
+def _swap_blue_yellow(bits):
+    return (bits & ~0x0C) | ((bits & 0x04) << 1) | ((bits & 0x08) >> 1)
+
+
+def report_for(st, counter, opts):
+    return ps4_report(st, counter, opts.tilt_gain,
+                      getattr(opts, "solo_as_frets", False),
+                      getattr(opts, "swap_blue_yellow", False))
+
+
+def ps4_report(st, counter, tilt_gain=1.0, solo_as_frets=False, swap_blue_yellow=False):
     """GuitarState -> PS4 Riffmaster input report (ID 1, 64 bytes).
 
     Bytes: 1-2 joystick, 5 hat (strum) + face buttons, 6 L1 share options L3,
@@ -403,6 +415,8 @@ def ps4_report(st, counter, tilt_gain=1.0, solo_as_frets=False):
     upper, lower = st.upper & 0x1F, st.lower & 0x1F
     if solo_as_frets:          # games without solo frets: make them normal frets
         upper, lower = upper | lower, 0
+    if swap_blue_yellow:       # workaround for games that read these two reversed
+        upper, lower = _swap_blue_yellow(upper), _swap_blue_yellow(lower)
     frets = upper | lower
     r = bytearray(64)
     r[0] = 0x01
@@ -434,6 +448,7 @@ def ps4_report(st, counter, tilt_gain=1.0, solo_as_frets=False):
         b6 |= 0x40     # solo frets / stick click -> L3
     r[6] = b6
     r[7] = (0x01 if BTN_MODE in st.keys else 0x00) | ((counter & 0x3F) << 2)
+    r[30] = 0x0A                           # power level, as a charged guitar reports
     r[35] = r[39] = 0x80                   # touchpad: no finger on it
     r[43] = st.pickup
     r[44] = st.whammy
@@ -492,10 +507,24 @@ def find_hidraw(phys):
     return None
 
 
+def ps4_capabilities_report():
+    """Feature report 0x03 as PS4 instruments answer it (format as read by SDL):
+    48 bytes, byte 2 = 0x27, byte 5 = device type (0x01 guitar), byte 24 =
+    guitar features (0x04 whammy, 0x02 tilt, 0x01 effects/pickup switch)."""
+    r = bytearray(48)
+    r[0] = 0x03
+    r[2] = 0x27
+    r[5] = 0x01
+    r[24] = 0x07
+    return bytes(r)
+
+
 class VirtualGuitar:
     """A virtual PS4 Riffmaster created through /dev/uhid."""
 
     def __init__(self, slot, log):
+        self.log = log
+        self.asked = set()
         self.slot = slot
         self.phys = "riffbridge-%d" % slot
         self.lock = threading.Lock()
@@ -544,8 +573,19 @@ class VirtualGuitar:
             etype = struct.unpack_from("<I", data, 0)[0]
             try:
                 if etype == UHID_GET_REPORT:
-                    req = struct.unpack_from("<I", data, 4)[0]
-                    self._write(struct.pack("<IIHH", UHID_GET_REPORT_REPLY, req, errno.EIO, 0))
+                    req, rnum, rtype = struct.unpack_from("<IBB", data, 4)
+                    answer = ps4_capabilities_report() if (rnum, rtype) == (0x03, 0) else None
+                    if answer:
+                        self._write(struct.pack("<IIHH", UHID_GET_REPORT_REPLY, req, 0,
+                                                len(answer)) + answer)
+                    else:
+                        self._write(struct.pack("<IIHH", UHID_GET_REPORT_REPLY, req,
+                                                errno.EIO, 0))
+                    if (rnum, rtype) not in self.asked:
+                        self.asked.add((rnum, rtype))
+                        self.log("virtual guitar %d: a program asked for %s report 0x%02x (%s)" % (
+                            self.slot, {0: "feature", 1: "output", 2: "input"}.get(rtype, "?"),
+                            rnum, "answered" if answer else "not supported"))
                 elif etype == UHID_SET_REPORT:
                     req = struct.unpack_from("<I", data, 4)[0]
                     self._write(struct.pack("<IIH", UHID_SET_REPORT_REPLY, req, 0))
@@ -1163,7 +1203,7 @@ class OwnReceiver(threading.Thread):
         auth = GipAuth(lambda pkt, ack: session.send(GIP_AUTH, pkt, ack=ack), self.note)
         counter = 0
         attempt = 0
-        guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
+        guitar.send(report_for(self.state, counter, self.opts))
 
         def begin(how):
             nonlocal deadline
@@ -1224,7 +1264,7 @@ class OwnReceiver(threading.Thread):
                     self.state.keys.discard(BTN_MODE)
                     if self.guide:
                         self.state.keys.add(BTN_MODE)
-                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
+                    guitar.send(report_for(self.state, counter, self.opts))
                 elif cmd == GIP_INPUT and not opts & OPT_INTERNAL:
                     if not self.connected:
                         self.connected = True
@@ -1233,7 +1273,7 @@ class OwnReceiver(threading.Thread):
                     self.inputs += 1
                     self.state.set_gip_input(payload, self.guide)
                     counter += 1
-                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
+                    guitar.send(report_for(self.state, counter, self.opts))
                 elif cmd == GIP_STATUS and payload and not payload[0] & 0x80:
                     self.note("guitar reports it disconnected")
 
@@ -1413,7 +1453,7 @@ class Mirror(threading.Thread):
             guitar = self.guitar_factory(self.slot, self.log)
             self.log("%s: connected, mirrored as virtual PS4 guitar %s" % (name, guitar.node))
             counter = 0
-            guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
+            guitar.send(report_for(self.state, counter, self.opts))
             dropped = False
             while not self.stop_event.is_set():
                 ready, _, _ = select.select([fd], [], [], 0.25)
@@ -1444,7 +1484,7 @@ class Mirror(threading.Thread):
                         self.state.axis(code, value)
                 if changed:
                     counter += 1
-                    guitar.send(ps4_report(self.state, counter, self.opts.tilt_gain, self.opts.solo_as_frets))
+                    guitar.send(report_for(self.state, counter, self.opts))
         except OSError as e:
             if e.errno not in (errno.ENODEV, errno.ENOENT):
                 self.failed = True
@@ -1660,6 +1700,8 @@ def cmd_install(opts):
         flags += " --swap-whammy-tilt"
     if opts.solo_as_frets:
         flags += " --solo-as-frets"
+    if opts.swap_blue_yellow:
+        flags += " --swap-blue-yellow"
     if opts.kernel_driver:
         flags += " --kernel-driver"
     with open(SERVICE_PATH, "w") as f:
@@ -1940,6 +1982,8 @@ def main(argv=None):
                         choices=["install", "uninstall", "status", "show", "test", "diag", "run"])
     parser.add_argument("--tilt-gain", type=float, default=1.0)
     parser.add_argument("--swap-whammy-tilt", action="store_true")
+    parser.add_argument("--swap-blue-yellow", action="store_true",
+                        help="swap the blue and yellow frets (workaround if a game reads them reversed)")
     parser.add_argument("--solo-as-frets", action="store_true",
                         help="solo frets act as the normal frets (for games without solo frets)")
     parser.add_argument("--max-guitars", type=int, default=4)
