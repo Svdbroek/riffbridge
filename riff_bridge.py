@@ -54,7 +54,7 @@ import sys
 import threading
 import time
 
-VERSION = "9"
+VERSION = "10"
 
 XBOX_VID, XBOX_PID = 0x0E6F, 0x0248   # Xbox Riffmaster receiver
 PS4_VID, PS4_PID = 0x0E6F, 0x024A     # PS4 Riffmaster receiver (what we pretend to be)
@@ -496,6 +496,14 @@ PS4_DESCRIPTOR = bytes([
     0x05, 0x01, 0x09, 0x33, 0x09, 0x34, 0x15, 0x00, 0x26, 0xFF, 0x00,
     0x75, 0x08, 0x95, 0x02, 0x81, 0x02,
     0x06, 0x00, 0xFF, 0x09, 0x21, 0x95, 0x36, 0x81, 0x02,
+    # output report 0x05 (lights/rumble on a DS4) and the feature reports a
+    # real PS4 instrument declares: 0x02 calibration, 0x03 capabilities /
+    # device type, 0x12 pairing info (serial), 0xA3 firmware info
+    0x85, 0x05, 0x09, 0x22, 0x95, 0x1F, 0x91, 0x02,
+    0x85, 0x02, 0x09, 0x24, 0x95, 0x24, 0xB1, 0x02,
+    0x85, 0x03, 0x09, 0x25, 0x95, 0x2F, 0xB1, 0x02,
+    0x85, 0x12, 0x09, 0x26, 0x95, 0x0F, 0xB1, 0x02,
+    0x85, 0xA3, 0x09, 0x27, 0x95, 0x30, 0xB1, 0x02,
     0xC0,
 ])
 
@@ -517,6 +525,25 @@ def ps4_capabilities_report():
     r[5] = 0x01
     r[24] = 0x07
     return bytes(r)
+
+
+def virtual_mac(slot):
+    """A locally administered MAC address, one per virtual guitar."""
+    return bytes([0x02, 0x52, 0x69, 0x66, 0x66, slot & 0xFF])
+
+
+def ps4_pairing_report(slot):
+    """Feature report 0x12 as a DS4 answers it: own MAC (reversed), then the
+    host's MAC. Programs read their serial number from it."""
+    return bytes([0x12]) + virtual_mac(slot)[::-1] + bytes([0x08, 0x25, 0x00]) + bytes(6)
+
+
+def feature_report(rnum, slot):
+    if rnum == 0x03:
+        return ps4_capabilities_report()
+    if rnum == 0x12:
+        return ps4_pairing_report(slot)
+    return None
 
 
 class VirtualGuitar:
@@ -551,8 +578,9 @@ class VirtualGuitar:
             raise
 
     def _create(self, bus):
+        uniq = ":".join("%02x" % b for b in virtual_mac(self.slot)).encode()
         header = struct.pack(CREATE2_HEADER, UHID_CREATE2, PS4_NAME, self.phys.encode(),
-                             self.phys.encode(), len(PS4_DESCRIPTOR), bus,
+                             uniq, len(PS4_DESCRIPTOR), bus,
                              PS4_VID, PS4_PID, PS4_VERSION, 0)
         self._write(header + PS4_DESCRIPTOR)
 
@@ -574,7 +602,7 @@ class VirtualGuitar:
             try:
                 if etype == UHID_GET_REPORT:
                     req, rnum, rtype = struct.unpack_from("<IBB", data, 4)
-                    answer = ps4_capabilities_report() if (rnum, rtype) == (0x03, 0) else None
+                    answer = feature_report(rnum, self.slot) if rtype == 0 else None
                     if answer:
                         self._write(struct.pack("<IIHH", UHID_GET_REPORT_REPLY, req, 0,
                                                 len(answer)) + answer)
@@ -1736,6 +1764,47 @@ def cmd_uninstall(opts):
     return 0
 
 
+def open_files():
+    """Device node -> names of the programs that have it open."""
+    users = collections.defaultdict(set)
+    for fd_dir in glob.glob("/proc/[0-9]*/fd"):
+        pid = fd_dir.split("/")[2]
+        try:
+            for fd in os.listdir(fd_dir):
+                target = os.readlink(os.path.join(fd_dir, fd))
+                if target.startswith("/dev/hidraw") or target.startswith("/dev/input/"):
+                    users[target].add(read_attr("/proc/" + pid, "comm"))
+        except OSError:
+            continue
+    return users
+
+
+def describe_virtual_guitars():
+    """How Linux presents each virtual guitar, and which programs use it."""
+    users = open_files()
+    lines = []
+    for path in sorted(glob.glob(os.path.join(SYSFS_HIDRAW, "hidraw*"))):
+        dev = os.path.join(path, "device")
+        info = dict(l.split("=", 1) for l in read_attr(dev, "uevent").split("\n") if "=" in l)
+        if not info.get("HID_PHYS", "").startswith("riffbridge-"):
+            continue
+        node = "/dev/" + os.path.basename(path)
+        bus = {"0003": "usb", "0005": "bluetooth"}.get(info.get("HID_ID", "")[:4], info.get("HID_ID", "?"))
+        lines.append("Virtual guitar %s: %s, bus %s, driver %s, used by: %s" % (
+            info["HID_PHYS"][len("riffbridge-"):], os.path.basename(node), bus, driver_of(dev),
+            ", ".join(sorted(users.get(node, ()))) or "nobody"))
+        for inp in sorted(glob.glob(os.path.join(dev, "input", "input*"))):
+            for ev in sorted(glob.glob(os.path.join(inp, "event*"))):
+                evnode = "/dev/input/" + os.path.basename(ev)
+                keys = parse_caps(read_attr(inp, "capabilities/key") or "0")
+                absb = parse_caps(read_attr(inp, "capabilities/abs") or "0")
+                lines.append("   input %s \"%s\" used by: %s" % (
+                    os.path.basename(ev), read_attr(inp, "name"),
+                    ", ".join(sorted(users.get(evnode, ()))) or "nobody"))
+                lines.append("     %s" % describe_caps(keys, absb))
+    return lines or ["Virtual guitars: none (switch a guitar on first)"]
+
+
 def cmd_status(opts):
     ver = installed_version()
     print("Service: %s" % ("running" if service_active() else "NOT running") +
@@ -1751,9 +1820,11 @@ def cmd_status(opts):
         print("Guitar input %s (%s), receiver %s" % (
             os.path.basename(i.node), i.mode,
             os.path.basename(i.receiver) if i.receiver else "?"))
+    for line in describe_virtual_guitars():
+        print(line)
     if ver:
         print("Recent log:")
-        out = subprocess.run(["journalctl", "-u", SERVICE, "-n", "8", "--no-pager", "-o", "cat"],
+        out = subprocess.run(["journalctl", "-u", SERVICE, "-n", "12", "--no-pager", "-o", "cat"],
                              capture_output=True, text=True, check=False).stdout
         for line in out.strip().splitlines():
             print("  " + line)
