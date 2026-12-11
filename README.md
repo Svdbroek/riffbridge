@@ -84,13 +84,14 @@ All commands need `sudo`.
 **Stage Tour asks what kind of controller the guitar is.** After the game update of 10/11 December
 2026, the Deck runs Stage Tour's *Windows* build through Proton. You can see this in `status`, which
 then lists `winedevice.exe` among the programs using the virtual guitar. The Windows build does not
-recognise the virtual guitar on its own, although it does react to it. The suggested fix is to run
-the native Linux build: in Steam, open Stage Tour → Properties → Compatibility, tick *Force the use of
-a specific Steam Play compatibility tool* and choose **Steam Linux Runtime**. Steam then downloads the
-Linux build. This fix has not been confirmed yet.
+recognise the virtual guitar on its own, although it does react to it. **Fix:** run the native Linux
+build. In Steam, open Stage Tour → Properties → Compatibility, tick *Force the use of a specific Steam
+Play compatibility tool* and choose **Steam Linux Runtime**. Steam then downloads the Linux build, and
+the guitars are recognised again (confirmed on 11 December 2026).
 
-**Blue and yellow are swapped** (seen after the same game update): reinstall with
-`--swap-blue-yellow`.
+**Blue and yellow are swapped.** This was seen while the game ran under Proton. Reinstall with
+`--swap-blue-yellow` if you see it, and reinstall without that option if the native build shows the
+two swapped the other way.
 
 **Solo frets do nothing in Stage Tour.** That is expected, because the game has no solo frets. Use
 `--solo-as-frets`.
